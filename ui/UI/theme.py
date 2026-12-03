@@ -217,7 +217,11 @@ def style_plot(plot_item, *, title: str = "", left: str = "", bottom: str = "") 
         ax.setPen(pg.mkPen(BORDER))
         ax.setTextPen(pg.mkPen(TEXT_MUTED))
         ax.setTickFont(mono)
-        ax.enableAutoSIPrefix(False)
+        # Plain numbers: enableAutoSIPrefix(False) still computes one last prefix
+        # from the current range, so switch it off directly.
+        ax.autoSIPrefix = False
+        ax.autoSIPrefixScale = 1.0
+        ax.labelUnitPrefix = ""
     plot_item.showGrid(x=True, y=True, alpha=0.18)
     if title:
         plot_item.setTitle(f"<span style='color:{TEXT_PRIMARY};font-size:{TEXT_MD}px;font-weight:700'>{title}</span>")
