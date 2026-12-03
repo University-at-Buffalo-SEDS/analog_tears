@@ -1,7 +1,6 @@
 """Link decoding (time map, loss counters) and recording (CSV, spooler, launch files)."""
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 

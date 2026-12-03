@@ -590,7 +590,7 @@ def main() -> None:
 
     com_port = str(args.port_positional or args.port).strip()
     profile_path = Path(args.radio_profile)
-    baud = int(args.baud or os.environ.get("ANALOG_TEARS_BAUD", 0) or default_baud(profile_path))
+    baud = args.baud or int(os.environ.get("ANALOG_TEARS_BAUD") or 0) or default_baud(profile_path)
 
     from gui import MainWindow
     import theme

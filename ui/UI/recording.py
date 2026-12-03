@@ -20,7 +20,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Callable, Optional

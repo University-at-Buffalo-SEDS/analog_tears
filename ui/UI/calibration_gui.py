@@ -8,7 +8,6 @@ selected sensor's channel; see calibration.py for the model and checks.
 from __future__ import annotations
 
 import copy
-import json
 import math
 from collections import deque
 from pathlib import Path

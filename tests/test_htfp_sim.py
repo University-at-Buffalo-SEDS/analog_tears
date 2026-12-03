@@ -1,6 +1,5 @@
 """The simulator's Python block encoder and board model."""
 import random
-import struct
 import sys
 import unittest
 from pathlib import Path
