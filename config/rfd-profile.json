@@ -3,7 +3,11 @@
   "firmware": "SiK",
   "note": "RFD900 SiK point-to-point pair for the HTFP link. Both radios are checked against this file: the board at boot, the UI when it opens the port. Throughput over range: highest air rate, ECC/MAVLink/resend off. Registers are matched by name.",
   "serial_baud": 115200,
-  "probe_bauds": [115200, 57600, 230400, 38400, 19200, 9600],
+  "probe_bauds": [
+    115200,
+    57600,
+    230400
+  ],
   "targets": {
     "SERIAL_SPEED": 115,
     "AIR_SPEED": 250,
@@ -16,7 +20,14 @@
     "RTSCTS": 0,
     "MAX_WINDOW": 131
   },
-  "report_only": ["TXPOWER", "MIN_FREQ", "MAX_FREQ", "NUM_CHANNELS", "ENCRYPTION_LEVEL", "MANCHESTER"],
+  "report_only": [
+    "TXPOWER",
+    "MIN_FREQ",
+    "MAX_FREQ",
+    "NUM_CHANNELS",
+    "ENCRYPTION_LEVEL",
+    "MANCHESTER"
+  ],
   "guard_ms": 1100,
   "reply_timeout_ms": 1000
 }
