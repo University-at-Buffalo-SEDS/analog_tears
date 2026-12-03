@@ -17,6 +17,7 @@ from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
 import theme as T
+import ui_settings
 from theme import Metric, button, card, label, set_prop
 
 IGNITER_AUTH_FILE = Path(__file__).with_name("igniter_auth.json")
@@ -295,7 +296,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.load_cur = Metric("Load (kg)")
         self.load_max = Metric("Load max")
         self.load_min = Metric("Load min")
-        self.psi_cur = Metric("Tank pressure (psi)")
+        self.psi_cur = Metric(f"{self._pt_name()} (psi)")
         self.psi_max = Metric("Pressure max")
         self.psi_min = Metric("Pressure min")
         for w in (self.load_cur, self.load_max, self.load_min, self.psi_cur, self.psi_max, self.psi_min):
@@ -308,7 +309,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.p_psi = self.plot_widget.addPlot(row=1, col=0)
         self.p_psi.setXLink(self.p_load)
         T.style_plot(self.p_load, title="1000kg Load Cell: Weight / Thrust", left="kg")
-        T.style_plot(self.p_psi, title="Tank Pressure", left="psi", bottom="time (s)")
+        T.style_plot(self.p_psi, title=self._pt_name(), left="psi", bottom="time (s)")
         self.c_load = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_KG1000, width=2))
         self.c_ch0 = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=1.5))
         self.c_psi = self.p_psi.plot([], [], pen=pg.mkPen(T.PLOT_IADC, width=2))
@@ -414,17 +415,24 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addLayout(row)
         self.fs_hint = label("Only while the board is Idle.", "muted")
         lay.addWidget(self.fs_hint)
-        # Whether a tank PT is plugged into the HTFP. Untick it when the HTFP only logs the
-        # load cells (no PT, igniter or valves connected; the valve board has the tank PT).
-        self.tank_pt_check = QtWidgets.QCheckBox("Tank PT connected to the HTFP")
-        self.tank_pt_check.setChecked(self.worker.tank_pt if self.worker is not None else True)
-        self.tank_pt_check.setToolTip("Untick when no tank PT is plugged into the HTFP, for example when it only "
-                                      "logs the load cells and the valve board has the tank PT. The board then "
-                                      "stops its PT stream, and the GS and the launch file record the pressure as "
-                                      "disabled at the source, not as a fault. Remembered across restarts; "
-                                      "applied while the board is Idle.")
-        self.tank_pt_check.toggled.connect(self._on_tank_pt)
-        lay.addWidget(self.tank_pt_check)
+        # What the HTFP's PT measures. Off when the HTFP only logs the load cells
+        # (no PT plugged in; the valve board has the tank PT).
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(label("HTFP PT", "muted"))
+        self.pt_role_combo = QtWidgets.QComboBox()
+        for role in ui_settings.PT_ROLES:
+            self.pt_role_combo.addItem(ui_settings.PT_ROLE_LABELS[role], role)
+        cur = self.worker.pt_role if self.worker is not None else "ox_tank"
+        self.pt_role_combo.setCurrentIndex(max(0, self.pt_role_combo.findData(cur)))
+        self.pt_role_combo.setToolTip(
+            "Ox tank: the GS may use it as the ox tank PT (when the valve board PT is faulted).\n"
+            "Chamber: the GS uses it as the combustion chamber PT (when no healthy DAQ chamber PT).\n"
+            "Off: no PT is plugged into the HTFP; the board stops its PT stream.\n"
+            "Display and record only on the GS, never safety. Remembered across restarts; "
+            "the stream change is applied while the board is Idle.")
+        self.pt_role_combo.currentIndexChanged.connect(self._on_pt_role)
+        row.addWidget(self.pt_role_combo, 1)
+        lay.addLayout(row)
         return f
 
     def _build_recording(self) -> QtWidgets.QFrame:
@@ -625,7 +633,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.metrics["gs"].set(label, "ok" if st.get("ok") else "danger")
         src = st.get("tank_source") or {}
         if src:
-            self.metrics["gs"].setToolTip(f"Fire tank pressure: {src.get('source')} ({src.get('reason')})")
+            tip = f"Fire tank pressure: {src.get('source')} ({src.get('reason')})"
+            if src.get("tank_pt_suspect"):
+                tip += "\nValve Board PT suspect"
+            if src.get("htfp") and src.get("htfp") != "healthy":
+                tip += f"\nHTFP PT: {src.get('htfp')}"
+            self.metrics["gs"].setToolTip(tip)
 
     def on_board_status(self, st: P.Status) -> None:
         prev_state = self._status.state if self._status else None
@@ -778,7 +791,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.load_max.set(_f(hi, fmt_l))
         self.load_min.set(_f(lo, fmt_l))
         cur, hi, lo = stats(py)
-        self.psi_cur.title.setText(f"TANK PRESSURE ({unit_p.upper()})")
+        self.psi_cur.title.setText(f"{self._pt_name().upper()} ({unit_p.upper()})")
         self.psi_cur.set(_f(cur, fmt_p), "accent" if cur is not None else "muted")
         self.psi_max.set(_f(hi, fmt_p))
         self.psi_min.set(_f(lo, fmt_p))
@@ -823,8 +836,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.raw_values_btn.setText("Show calibrated" if checked else "Show raw")
         T.style_plot(self.p_load, title="1000kg Load Cell: raw ch1" if checked else "1000kg Load Cell: Weight / Thrust",
                      left="V" if checked else "kg")
-        T.style_plot(self.p_psi, title="Tank Pressure: raw" if checked else "Tank Pressure",
-                     left="counts" if checked else "psi", bottom="time (s)")
+        self._apply_pt_role_labels("")
         self._redraw()
         self._emit_ui_state()
 
@@ -899,9 +911,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmd_status_lbl.setText(f"Sent: {cmd} {'ON' if on else 'OFF'} (waiting…)")
         set_prop(self.cmd_status_lbl, "notice", "info")
 
-    def _on_tank_pt(self, enabled: bool) -> None:
+    def _on_pt_role(self, _index: int) -> None:
+        role = self.pt_role_combo.currentData()
         if self.worker is not None:
-            self.worker.set_tank_pt(enabled)
+            self.worker.set_pt_role(role)
+        self._apply_pt_role_labels(role)
+
+    def _pt_name(self) -> str:
+        role = self.pt_role_combo.currentData() if hasattr(self, "pt_role_combo") else (
+            self.worker.pt_role if self.worker is not None else "ox_tank")
+        return {"chamber": "Chamber Pressure", "off": "Pressure (PT off)"}.get(role, "Tank Pressure")
+
+    def _apply_pt_role_labels(self, _role: str) -> None:
+        raw = getattr(self, "_show_raw", False)
+        T.style_plot(self.p_psi, title=f"{self._pt_name()}: raw" if raw else self._pt_name(),
+                     left="counts" if raw else "psi", bottom="time (s)")
 
     def _on_apply_fs(self) -> None:
         fs = int(self.fs_spin.value())

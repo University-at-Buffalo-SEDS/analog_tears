@@ -188,9 +188,60 @@ class Client(unittest.TestCase):
         self.assertEqual(sent[0], {"utc_ms": t, "kg1000": 1.0, "kg50": 5.0, "load_kg": 1.0, "tank_psi": 600.0})
         self.c.step()
         self.assertEqual(len([s for b in self.gs.batches for s in b["samples"]]), 5)  # acked: not resent
-        self.c.tank_pressure_disabled = True
+        self.c.pressure_role = "off"
+        self.c.queue_samples([G.LiveSample(t + 10, 1.0, 5.0, 1.0, 600.0)])
         self.c.step()
-        self.assertTrue(self.gs.batches[-1]["tank_pressure_disabled"])
+        b = self.gs.batches[-1]
+        self.assertTrue(b["tank_pressure_disabled"])
+        self.assertNotIn("pressure_role", b)           # off is what tank_pressure_disabled implies
+        self.assertNotIn("tank_psi", b["samples"][0])
+
+    def test_chamber_role_sends_chamber_psi(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0)])
+        self.c.pressure_role = "chamber"                # queued under ox_tank: pressure dropped
+        self.c.queue_samples([G.LiveSample(t + 1, 1.0, 5.0, 1.0, 310.0)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual((b["pressure_role"], b["tank_pressure_disabled"]), ("chamber", True))
+        self.assertEqual([s.get("chamber_psi") for s in b["samples"]], [None, 310.0])
+        self.assertFalse(any("tank_psi" in s for s in b["samples"]))
+
+    def test_without_a_calibrated_kg50_the_batch_says_kg50_absent(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.kg50_absent = True
+        self.c.queue_samples([G.LiveSample(t, 12.0, None, 12.0, None)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertTrue(b["kg50_absent"])
+        self.assertEqual(b["samples"], [{"utc_ms": t, "kg1000": 12.0, "load_kg": 12.0}])
+
+    def test_request_uses_only_contract_fields(self):
+        fx = json.loads((FIX / "htfp-live-request.json").read_text())
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertLessEqual(set(b) - {"samples"}, set(fx))   # ox_tank: no pressure_role, old stations accept it
+        self.assertLessEqual(set(b["samples"][0]), set(fx["samples"][0]) | {"tank_psi", "kg50"})
+
+    def test_chamber_and_off_batches_match_the_gs_fixtures(self):
+        self.c.step()
+        base = int(self.c.clock.now_ms())
+        for i, role in enumerate(("chamber", "off")):
+            fx = json.loads((FIX / f"htfp-live-request-{role}.json").read_text())
+            self.c.pressure_role = role
+            t = base + 10 * (i + 1)
+            self.c.queue_samples([G.LiveSample(t, 0.42, 7.95, 0.42, 14.2)])
+            self.c.step()
+            b = self.gs.batches[-1]
+            self.assertEqual(set(b), set(fx), role)
+            for k in ("pressure_role", "tank_pressure_disabled", "kg50_absent", "schema", "source"):
+                self.assertEqual(b.get(k), fx.get(k), (role, k))
+            self.assertEqual(set(b["samples"][0]), set(fx["samples"][0]), role)
 
     def test_upload_posts_the_raw_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -264,6 +315,32 @@ class SdExport(unittest.TestCase):
             self.assertNotIn("tank_pressure_v,", text.split("# channel=load_kg")[1])
             self.assertIn(",local,", text)
 
+
+    def test_chamber_role_writes_chamber_pressure_v(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = X.export(self.make_launch_csv(Path(d)), pressure_role="chamber")
+            lines = out.read_text().splitlines()
+            self.assertIn("tank_pressure_disabled=1", lines[1])
+            self.assertIn("pressure_role=chamber", lines[1])
+            self.assertIn("chamber_pressure_v:v=psig", lines[2])
+            self.assertTrue(any(l.startswith("# channel=chamber_pressure_v,") for l in lines))
+            body = [l for l in lines if not l.startswith("#")][1:]
+            self.assertTrue(any(",chamber_pressure_v," in l for l in body))
+            self.assertFalse(any("tank_pressure_v" in l for l in lines))
+
+
+    def test_chamber_export_has_the_gs_example_header(self):
+        ex = (FIX / "chamber" / "HTFP_LAUNCH_0001.CSV").read_text().splitlines()
+        with tempfile.TemporaryDirectory() as d:
+            mine = X.export(self.make_launch_csv(Path(d)), pressure_role="chamber").read_text().splitlines()
+        self.assertEqual(mine[0], ex[0])
+        flags = lambda line: {kv for kv in line.split(",")[1:] if not kv.startswith(("firmware=", "tick_hz="))}
+        self.assertEqual(flags(mine[1]), flags(ex[1]))
+        self.assertEqual(mine[2], ex[2])
+        chan = lambda lines: [l.split(",sample_rate_hz")[0] for l in lines if l.startswith("# channel=")]
+        self.assertEqual(chan(mine), chan(ex))
+        self.assertEqual({l.split(",")[2] for l in mine if not l.startswith("#")} - {"sensor"},
+                         {l.split(",")[2] for l in ex if not l.startswith("#")} - {"sensor"})
 
 class GsWindow(unittest.TestCase):
     def setUp(self):

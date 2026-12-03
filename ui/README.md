@@ -222,12 +222,22 @@ Tokens are never logged.
 - **Live.** Every 150 ms the UI posts the new samples (1000 kg, 50 kg, load,
   tank psi) to `POST /api/ingest/live/HTFP`; an empty batch is the heartbeat.
   The GS shows them in Data › Loadcell › HTFP and records them.
-- **Tank pressure.** Untick **Tank PT connected to the HTFP** (or start with
-  `--no-tank-pt`) when no PT is plugged into the HTFP, for example when it only
-  logs the load cells, with no PT, igniter or valves connected, and the valve
-  board has the tank PT. The board stops the PT stream, and the live batches
-  and the SD file say `tank_pressure_disabled`, so the GS records the pressure
-  as disabled at the source rather than as a fault and keeps the valve board PT.
-  The choice is saved in `ui/UI/htfp_ui_settings.json` (not committed) and
-  restored at the next start; `--no-tank-pt` overrides it. The GS picks one tank source per fire
-  (the valve board PT when healthy, else the HTFP's).
+- **HTFP PT.** The **HTFP PT** selector (or `--pt-role ox_tank|chamber|off`)
+  says what the HTFP's PT measures:
+  - **Ox tank PT** (default): live `tank_psi` and SD `tank_pressure_v`. The GS
+    uses one tank PT per fire: the valve board PT when healthy, else the HTFP's.
+  - **Chamber (CC) PT**: live `chamber_psi` with `"pressure_role": "chamber"`,
+    SD `chamber_pressure_v` with `pressure_role=chamber`. The GS uses it as the
+    chamber PT when no healthy DAQ chamber PT is present. It is never a tank
+    candidate (`tank_pressure_disabled` is set).
+  - **Off** (`--no-tank-pt` too): nothing is plugged into the HTFP. The board
+    stops its PT stream, and the GS records the pressure as disabled at the
+    source, not as a fault.
+
+  Every role is display and record only on the GS. `pressure_role` is sent
+  only for the chamber role, because stations older than the field refuse
+  batches that carry it. The choice is saved in `ui/UI/htfp_ui_settings.json`
+  (not committed) and restored at the next start; the flags override it. The
+  board's stream change is applied while it is Idle.
+- **No calibrated 50 kg cell.** Live batches say `kg50_absent` and leave out
+  `kg50`, so `load_kg` = 1000 kg cell.

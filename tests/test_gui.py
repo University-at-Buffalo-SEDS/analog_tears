@@ -107,6 +107,23 @@ class EndToEnd(unittest.TestCase):
         self.worker.send_command("I", False)
         self.assertTrue(self.pump(2, lambda: win.launch_badge.text() == "DRAINING"))
 
+    def test_pt_role_selector_relabels_and_streams_off(self):
+        import main
+        saved = []
+        orig, main.save_setting = main.save_setting, lambda k, v, *a: saved.append((k, v))  # not the operator's file
+        try:
+            combo = self.win.pt_role_combo
+            self.assertEqual(combo.currentData(), "ox_tank")
+            combo.setCurrentIndex(combo.findData("chamber"))
+            self.assertTrue(self.pump(2, lambda: self.worker.pt_role == "chamber"))
+            self.assertIn(">Chamber Pressure<", self.win.p_psi.titleLabel.text)
+            combo.setCurrentIndex(combo.findData("off"))
+            self.assertTrue(self.pump(2, lambda: self.worker.pt_role == "off"))
+            self.assertFalse(self.worker._tank_pt)
+            self.assertEqual(saved, [("pt_role", "chamber"), ("pt_role", "off")])
+        finally:
+            main.save_setting = orig
+
     def test_calibration_window_capture_and_save(self):
         import calibration as C
         win = self.win

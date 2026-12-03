@@ -1,10 +1,24 @@
 {
   "accepted": 5,
+  "chamber_pressure_source": {
+    "chamber_pt_suspect": false,
+    "daq": "absent",
+    "daq_present": false,
+    "fire_final": false,
+    "fire_t0_utc_ms": null,
+    "htfp": "disabled_at_source",
+    "htfp_present": false,
+    "reason": "fixture-reason",
+    "secondary": null,
+    "source": "none"
+  },
+  "chamber_psi_missing": 0,
   "clock_skew_ms": 1,
   "duplicates": 0,
   "flags": [
     "tank_psi_missing"
   ],
+  "kg50_missing": 0,
   "last_accepted_utc_ms": 1,
   "launch_clock": {
     "anchor_timestamp_ms": null,
@@ -21,13 +35,14 @@
   "tank_pressure_source": {
     "fire_final": false,
     "fire_t0_utc_ms": null,
+    "htfp": "healthy",
     "htfp_present": true,
-    "htfp_pressure_disabled": false,
     "reason": "fixture-reason",
+    "secondary": null,
     "source": "htfp",
-    "valve_board_present": false,
-    "valve_board_problem": "fixture-valve_board_problem"
+    "tank_pt_suspect": false,
+    "valve_board": "absent",
+    "valve_board_present": false
   },
-  "tank_psi_ignored": 0,
   "tank_psi_missing": 1
 }

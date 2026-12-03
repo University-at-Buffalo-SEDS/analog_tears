@@ -174,9 +174,9 @@ class _Http:
 class LiveSample:
     utc_ms: int
     kg1000: float
-    kg50: float
+    kg50: Optional[float]   # None: no calibrated 50 kg cell (batch says kg50_absent)
     load_kg: float
-    tank_psi: Optional[float]
+    pressure_psi: Optional[float]   # the HTFP PT, sent as tank_psi or chamber_psi by its role
 
 
 class GsClient(threading.Thread):
@@ -199,7 +199,8 @@ class GsClient(threading.Thread):
         self._lock = threading.Lock()
         self._live: deque[LiveSample] = deque(maxlen=BUFFER_SAMPLES)
         self._last_queued_ms = -1
-        self.tank_pressure_disabled = False
+        self._pressure_role = "ox_tank"
+        self.kg50_absent = False
         self.stream_id = stream_id or f"htfp-{int(host_ms())}"
         self._seq = 0
         self._uploads: deque[tuple[Path, float]] = deque()  # (path, not before host ms)
@@ -211,6 +212,26 @@ class GsClient(threading.Thread):
     # -- called from the worker thread ------------------------------------
     def stop(self) -> None:
         self._stop.set()
+
+    @property
+    def pressure_role(self) -> str:
+        return self._pressure_role
+
+    @pressure_role.setter
+    def pressure_role(self, role: str) -> None:
+        """ox_tank | chamber | off. Queued samples lose their pressure on a
+        change: it was measured under the old role."""
+        if role not in ("ox_tank", "chamber", "off"):
+            raise ValueError(role)
+        with self._lock:
+            if role != self._pressure_role:
+                for s in self._live:
+                    s.pressure_psi = None
+            self._pressure_role = role
+
+    @property
+    def tank_pressure_disabled(self) -> bool:
+        return self._pressure_role != "ox_tank"
 
     def queue_samples(self, samples: list[LiveSample]) -> None:
         if not self._upload_token:
@@ -259,8 +280,13 @@ class GsClient(threading.Thread):
             batch = list(self._live)[:MAX_BATCH] if self.clock.valid else []
         self._seq += 1
         body = {"schema": SCHEMA, "source": "HTFP", "stream_id": self.stream_id, "seq": self._seq,
-                "tank_pressure_disabled": bool(self.tank_pressure_disabled),
-                "samples": [self._sample_json(s) for s in batch]}
+                "tank_pressure_disabled": self.tank_pressure_disabled,
+                "kg50_absent": bool(self.kg50_absent),
+                "samples": [self._sample_json(s, self._pressure_role) for s in batch]}
+        if self._pressure_role == "chamber":
+            # Only when needed: stations before pressure_role refuse unknown
+            # fields, and ox_tank / off are the defaults it implies.
+            body["pressure_role"] = "chamber"
         try:
             status, data, headers, t_send, t_recv = self._timed(
                 "POST", "/api/ingest/live/HTFP", self._upload_token, json.dumps(body).encode(), "application/json")
@@ -313,11 +339,12 @@ class GsClient(threading.Thread):
             self._set_status(False, f"HTTP {status}")
 
     @staticmethod
-    def _sample_json(s: LiveSample) -> dict:
-        d = {"utc_ms": int(s.utc_ms), "kg1000": round(s.kg1000, 4), "kg50": round(s.kg50, 4),
-             "load_kg": round(s.load_kg, 4)}
-        if s.tank_psi is not None:
-            d["tank_psi"] = round(s.tank_psi, 3)
+    def _sample_json(s: LiveSample, role: str = "ox_tank") -> dict:
+        d = {"utc_ms": int(s.utc_ms), "kg1000": round(s.kg1000, 4), "load_kg": round(s.load_kg, 4)}
+        if s.kg50 is not None:
+            d["kg50"] = round(s.kg50, 4)
+        if s.pressure_psi is not None and role != "off":
+            d["chamber_psi" if role == "chamber" else "tank_psi"] = round(s.pressure_psi, 3)
         return d
 
     def _poll_view(self) -> None:

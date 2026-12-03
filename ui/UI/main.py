@@ -41,7 +41,8 @@ DEFAULT_PROFILE = REPO_ROOT / "config" / "rfd-profile.json"
 DATA_DIR = UI_DIR / "Data"
 SETTINGS_PATH = ui_settings.SETTINGS_PATH
 save_setting = ui_settings.save_setting
-tank_pt_connected_at_start = ui_settings.tank_pt_connected_at_start
+pt_role_at_start = ui_settings.pt_role_at_start
+PT_ROLES = ui_settings.PT_ROLES
 
 
 def default_baud(profile_path: Path) -> int:
@@ -74,7 +75,7 @@ class RadioWorker(QtCore.QThread):
     def __init__(self, *, com_port: str, calibration_path: Path, baudrate: int = 115200,
                  radio_check: bool = True, profile_path: Path = DEFAULT_PROFILE,
                  sim_rate_hz: Optional[float] = None, sim_loss: float = 0.0,
-                 data_dir: Path = DATA_DIR, tank_pt: bool = True,
+                 data_dir: Path = DATA_DIR, pt_role: str = "ox_tank",
                  gs_url: Optional[str] = None, gs_token: Optional[str] = None,
                  gs_upload_token: Optional[str] = None, parent=None):
         super().__init__(parent)
@@ -92,8 +93,9 @@ class RadioWorker(QtCore.QThread):
         self._rows = RowBuilder()
         self._state = 0
         self._outputs = 0
-        # Tank PT stream wanted from the board (off when the valve board has the PT).
-        self._tank_pt = bool(tank_pt)
+        # What the HTFP's PT measures: ox_tank, chamber, or off (nothing plugged
+        # in; the board's PT stream is turned off).
+        self._pt_role = pt_role if pt_role in PT_ROLES else "ox_tank"
         self._tank_pt_sent_at = 0.0
         # Ground station (gs_link.py): launch clock, network time, live
         # ingest and the launch-file upload.
@@ -142,16 +144,23 @@ class RadioWorker(QtCore.QThread):
     def send_config(self, ad_fs: int) -> None:
         self._inbox.put(("config", int(ad_fs)))
 
-    def set_tank_pt(self, enabled: bool) -> None:
-        """A tank PT is connected to the HTFP (True): stream it. None connected
-        (False), e.g. the HTFP only logs the load cells while the valve board
-        has the tank PT: the board stops its PT stream. The choice is saved."""
-        self._inbox.put(("tank_pt", bool(enabled)))
-        save_setting("tank_pt_connected", bool(enabled))
+    def set_pt_role(self, role: str) -> None:
+        """What the HTFP's PT measures: ox_tank (a GS tank PT candidate),
+        chamber (the GS chamber PT) or off (none plugged in, e.g. the HTFP only
+        logs the load cells): the board's PT stream is off. Saved."""
+        if role not in PT_ROLES:
+            raise ValueError(role)
+        self._inbox.put(("pt_role", role))
+        save_setting("pt_role", role)
 
     @property
-    def tank_pt(self) -> bool:
-        return self._tank_pt
+    def pt_role(self) -> str:
+        return self._pt_role
+
+    @property
+    def _tank_pt(self) -> bool:
+        """The board streams its PT (any role but off)."""
+        return self._pt_role != "off"
 
     @QtCore.pyqtSlot(str)
     def start_logging(self, filename: str) -> None:
@@ -206,13 +215,13 @@ class RadioWorker(QtCore.QThread):
                     self._log_event("info", "gs_upload", text, extra={k: d.get(k) for k in
                                     ("file", "status", "http", "upload_id", "capture")})
                     self.status.emit(text)
-                elif kind == "tank_pt":
-                    self._tank_pt = msg[1]
+                elif kind == "pt_role":
+                    self._pt_role = msg[1]
                     if self._gs is not None:
-                        self._gs.tank_pressure_disabled = not msg[1]
+                        self._gs.pressure_role = msg[1]
                     self._tank_pt_sent_at = 0.0
-                    self._log_event("info", "tank_pt", "connected" if msg[1] else "not connected")
-                    self.status.emit("Tank PT: connected to the HTFP" if msg[1] else "Tank PT: not connected to the HTFP")
+                    self._log_event("info", "pt_role", msg[1])
+                    self.status.emit(f"HTFP PT: {ui_settings.PT_ROLE_LABELS[msg[1]]}")
                 elif kind == "start_logging":
                     self._start_logging(msg[1])
                 elif kind == "stop_logging":
@@ -344,7 +353,7 @@ class RadioWorker(QtCore.QThread):
         self._spooler.start()
         self._reload_calibration()
         if self._gs is not None:
-            self._gs.tank_pressure_disabled = not self._tank_pt
+            self._gs.pressure_role = self._pt_role
             self._gs.start()
         connected = False
         last_status_msg = ""
@@ -481,6 +490,8 @@ class RadioWorker(QtCore.QThread):
         # Rows count as GS network time once the GS clock has been good long
         # enough for the board's 16-sample sync window to follow it.
         network = self._gs is not None and self._gs.clock.settled(20.0)
+        if self._gs is not None:
+            self._gs.kg50_absent = not cal.ch0.valid
         live: list[gs_link.LiveSample] = []
         thrust = self._thrust
         for s in samples:
@@ -501,8 +512,12 @@ class RadioWorker(QtCore.QThread):
             psi = cal.iadc(s.iadc) if s.iadc is not None else float("nan")
             source = "network" if network and s.synced else "local"
             line = rows.line(s, load, psi, state, outputs, kg1000, kg50, source)
-            if (source == "network" and s.channel == 1 and math.isfinite(load) and math.isfinite(kg50)):
-                live.append(gs_link.LiveSample(int(t_ms), kg1000, kg50, load,
+            # Without a calibrated 50 kg cell the batch says kg50_absent and
+            # load = kg1000 (htfp-live-ingest.md section 1); a calibrated cell
+            # gone stale (kg50 NaN) is not sent.
+            if (source == "network" and s.channel == 1 and math.isfinite(load)
+                    and (not cal.ch0.valid or math.isfinite(kg50))):
+                live.append(gs_link.LiveSample(int(t_ms), kg1000, kg50 if cal.ch0.valid else None, load,
                                                psi if self._tank_pt and math.isfinite(psi) else None))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
@@ -692,7 +707,7 @@ class RadioWorker(QtCore.QThread):
     def _export_launch_file(self, path: str) -> None:
         try:
             out = gs_sd_export.export(Path(path), cal_cfg=self._cal.cfg,
-                                      tank_pressure_disabled=not self._tank_pt, firmware=self._firmware)
+                                      pressure_role=self._pt_role, firmware=self._firmware)
         except Exception as e:
             self._log_event("error", "gs_export_failed", f"{Path(path).name}: {e}")
             self.status.emit(f"GS-format export failed: {e}")
@@ -744,8 +759,10 @@ def main() -> None:
     parser.add_argument("--gs-upload-token-file", default=None,
                         help="File with a GS board data upload token, gsu1.… (or HTFP_GS_UPLOAD_TOKEN): "
                              "live ingest, launch clock and the launch-file upload; never logged")
-    parser.add_argument("--no-tank-pt", action="store_true",
-                        help="No tank PT is connected to the HTFP: turn its PT stream off (overrides the saved choice)")
+    parser.add_argument("--pt-role", choices=PT_ROLES, default=None,
+                        help="What the HTFP PT measures: ox_tank, chamber (the GS chamber PT) or off "
+                             "(overrides the saved choice)")
+    parser.add_argument("--no-tank-pt", action="store_true", help="Same as --pt-role off")
     parser.add_argument("--csv", default=str(DATA_DIR / "HTF_Data.csv"), help="Default session CSV filename")
     parser.add_argument("--calibration", default=str(UI_DIR / "loadcell_calibration.json"),
                         help="Calibration JSON")
@@ -772,7 +789,7 @@ def main() -> None:
     worker = RadioWorker(com_port=com_port, calibration_path=Path(args.calibration), baudrate=baud,
                          radio_check=not args.no_radio_check, profile_path=profile_path,
                          sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss,
-                         tank_pt=tank_pt_connected_at_start(args.no_tank_pt), gs_url=args.gs,
+                         pt_role=pt_role_at_start(args.pt_role, args.no_tank_pt), gs_url=args.gs,
                          gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None,
                          gs_upload_token=gs_link.read_token(args.gs_upload_token_file, "HTFP_GS_UPLOAD_TOKEN")
                          if args.gs else None)
