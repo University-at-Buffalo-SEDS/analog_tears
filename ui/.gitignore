@@ -8,3 +8,5 @@ UI/serial_data.csv
 
 .DS_Store
 /UI/Data/
+/UI/calibration_backups/
+/UI/*.draft.json
