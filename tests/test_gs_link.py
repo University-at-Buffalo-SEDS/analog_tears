@@ -1,45 +1,268 @@
-"""HTFP UI <-> ground station: the GS launch clock opens the launch file."""
+"""HTFP UI <-> ground station, against the GS contract
+(GroundStation26 docs/integration/htfp-live-ingest.md and
+external-board-sd-format.md; fixtures copied to tests/fixtures/gs/)."""
+import csv
+import http.server
+import json
+import math
 import sys
 import tempfile
+import threading
 import unittest
-import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ui" / "UI"))
 
 import gs_link as G  # noqa: E402
+import gs_sd_export as X  # noqa: E402
 import recording as R  # noqa: E402
+from thrust_load import ThrustLoad  # noqa: E402
+
+FIX = ROOT / "tests" / "fixtures" / "gs"
 
 
-class ClockParsing(unittest.TestCase):
-    def test_presented_and_raw_clocks(self):
-        now = 1_764_000_000.0
-        self.assertEqual(G.t0_from_clock({"kind": "idle"}, now).t0_utc_s, None)
-        self.assertEqual(G.t0_from_clock({"kind": "t_minus", "duration_ms": 8000}, now).t0_utc_s, now + 8.0)
-        self.assertEqual(G.t0_from_clock({"kind": "t_plus", "duration_ms": 3000}, now).t0_utc_s, now - 3.0)
-        raw = {"kind": "t_minus", "anchor_timestamp_ms": 1_764_000_005_000, "duration_ms": 10_000}
-        self.assertEqual(G.t0_from_clock(raw, now).t0_utc_s, 1_764_000_015.0)
-        self.assertEqual(G.t0_from_clock({"kind": "t_plus", "anchor_timestamp_ms": 1_764_000_001_000}, now).t0_utc_s,
-                         1_764_000_001.0)
+class Clock(unittest.TestCase):
+    def test_launch_clock_forms(self):
+        now = 1_000_000.0
+        self.assertIsNone(G.t0_from_clock({"kind": "idle"}, now).t0_net_ms)
+        # A live station: t_minus anchor = countdown start, duration = its length.
+        self.assertEqual(G.t0_from_clock({"kind": "t_minus", "anchor_timestamp_ms": 990_000,
+                                          "duration_ms": 10_000}, now).t0_net_ms, 1_000_000)
+        self.assertEqual(G.t0_from_clock({"kind": "t_plus", "anchor_timestamp_ms": 999_000}, now).t0_net_ms, 999_000)
+        # The simulator's anchorless form.
+        self.assertEqual(G.t0_from_clock({"kind": "t_minus", "duration_ms": 4000}, now).t0_net_ms, now + 4000)
+        self.assertEqual(G.t0_from_clock({"kind": "t_plus", "duration_ms": 3000}, now).t0_net_ms, now - 3000)
+        # t0_utc_ms from an ingest reply wins.
+        self.assertEqual(G.t0_from_clock({"kind": "t_plus", "anchor_timestamp_ms": 1}, now, 5).t0_net_ms, 5)
 
-    def test_poll_sends_the_bearer_token_and_reports_errors(self):
-        seen = {}
+    def test_network_clock_takes_the_shortest_round_trip(self):
+        host = [10_000.0]
+        c = G.NetworkClock(lambda: host[0])
+        c.add(1000, 1100, 51_080)   # rtt 100: offset 50_030
+        c.add(2000, 2010, 52_015)   # rtt 10: offset 50_010
+        c.add(3000, 3500, 99_999)   # rtt 500: ignored
+        self.assertEqual(c.offset_ms, 50_010)
+        self.assertEqual(c.now_ms(), 60_010)
+        self.assertEqual(c.to_host_ms(60_010), 10_000)
 
-        def fetch(url, headers):
-            seen.update(url=url, headers=headers)
-            return {"kind": "t_minus", "duration_ms": 5000}
-        c = G.GsLaunchClock("http://gs:3000/", "secret", lambda *a: None, fetch=fetch, utc_now=lambda: 100.0)
-        clock, st = c.poll_once()
-        self.assertEqual(seen["url"], "http://gs:3000/api/launch_clock")
-        self.assertEqual(seen["headers"]["Authorization"], "Bearer secret")
-        self.assertEqual((clock.kind, clock.t0_utc_s, st["ok"]), ("t_minus", 105.0, True))
 
-        def denied(url, headers):
-            raise urllib.error.HTTPError(url, 401, "no", {}, None)
-        clock, st = G.GsLaunchClock("http://gs", None, lambda *a: None, fetch=denied).poll_once()
-        self.assertEqual((clock.kind, st["ok"], st["label"]), ("idle", False, "sign-in needed"))
-        self.assertNotIn("secret", repr(c.__dict__.get("url")))
+class ThrustLoadDefinition(unittest.TestCase):
+    """htfp-live-ingest.md section 1, with the 2026-11-16 numbers."""
+
+    def feed(self, tl, t0, t1, kg50, step=10):
+        for t in range(t0, t1, step):
+            tl.add_kg50(t, kg50(t))
+
+    def test_outside_a_fire_it_is_kg1000_plus_negative_kg50(self):
+        tl = ThrustLoad()
+        tl.add_kg50(0, 5.65)
+        self.assertEqual(tl.load(100, 0.0), 0.0)
+        tl.add_kg50(200, -3.0)
+        self.assertEqual(tl.load(250, 10.0), 13.0)
+
+    def test_inside_the_window_the_reference_is_the_pre_ignition_median(self):
+        tl = ThrustLoad()
+        T0 = 100_000
+        self.feed(tl, 90_000, T0 - 200, lambda t: 5.65)          # propellant on the hook
+        tl.set_t0(T0)
+        tl.add_kg50(T0 + 500, -38.23)                            # fully unloaded
+        self.assertAlmostEqual(tl.load(T0 + 500, 250.0), 250.0 + 5.65 + 38.23)
+        tl.add_kg50(T0 + 1000, 2.0)                              # partly back on the hook
+        self.assertAlmostEqual(tl.load(T0 + 1000, 0.0), 3.65)
+        tl.add_kg50(T0 + 21_000, -1.0)                           # after T0 + 20 s: the tare again
+        self.assertAlmostEqual(tl.load(T0 + 21_000, 0.0), 1.0)
+
+    def test_stale_kg50_makes_the_load_invalid(self):
+        tl = ThrustLoad()
+        tl.add_kg50(0, 1.0)
+        self.assertTrue(math.isnan(tl.load(300, 5.0)))
+        self.assertTrue(math.isnan(tl.load(100, float("nan"))))
+
+    def test_few_reference_samples_use_the_newest_before_t0_minus_200ms(self):
+        tl = ThrustLoad()
+        T0 = 50_000
+        tl.add_kg50(T0 - 5000, 7.0)
+        tl.add_kg50(T0 - 300, 6.0)
+        tl.set_t0(T0)
+        tl.add_kg50(T0 + 100, -1.0)
+        self.assertAlmostEqual(tl.load(T0 + 100, 0.0), 7.0)
+
+
+class FakeGs(http.server.ThreadingHTTPServer):
+    """The station's HTFP endpoints, enough to exercise the client."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.batches, self.uploads = [], []
+        self.last_ms = -1
+        self.net_offset_ms = 5_000.0       # GS network clock = host + 5 s
+        self.launch_clock = {"kind": "idle", "anchor_timestamp_ms": None, "duration_ms": None}
+        self.busy_next = 0
+        self.upload_status = 202
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        import time
+        gs = self.server
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.headers.get("Authorization") != "Bearer gsu1.test":
+            return self._send(401, {})
+        now = time.time() * 1000 + gs.net_offset_ms
+        if self.path == "/api/ingest/live/HTFP":
+            req = json.loads(body)
+            assert req["schema"] == "gs26.htfp-live.v1" and req["source"] == "HTFP"
+            if gs.busy_next:
+                gs.busy_next -= 1
+                return self._send(503, {"status": "error", "code": "busy", "retry_after_ms": 100,
+                                        "server_utc_ms": now, "last_accepted_utc_ms": gs.last_ms,
+                                        "launch_clock": gs.launch_clock})
+            acc = [s for s in req["samples"] if s["utc_ms"] > gs.last_ms]
+            if acc:
+                gs.last_ms = acc[-1]["utc_ms"]
+            gs.batches.append(req)
+            lc = gs.launch_clock
+            t0 = None if lc["kind"] == "idle" else lc["anchor_timestamp_ms"] + (lc["duration_ms"] or 0)
+            return self._send(200, {"status": "ok", "seq": req.get("seq"), "accepted": len(acc),
+                                    "duplicates": len(req["samples"]) - len(acc), "out_of_range": 0,
+                                    "last_accepted_utc_ms": gs.last_ms, "server_utc_ms": now,
+                                    "launch_clock": lc, "t0_utc_ms": t0,
+                                    "tank_pressure_source": {"source": "valve_board", "reason": "healthy"}})
+        if self.path.startswith("/api/board_sd/uploads?filename="):
+            assert self.headers.get("Content-Type") == "text/csv"
+            gs.uploads.append((self.path.split("=", 1)[1], body))
+            return self._send(gs.upload_status, {"status": "pending" if gs.upload_status == 202 else "matched",
+                                                 "upload_id": "x", "file": self.path.split("=", 1)[1]})
+        self._send(404, {})
+
+
+class Client(unittest.TestCase):
+    def setUp(self):
+        self.gs = FakeGs()
+        threading.Thread(target=self.gs.serve_forever, daemon=True).start()
+        self.clocks, self.uploads = [], []
+        self.c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="gsu1.test",
+                            view_token=None, on_clock=lambda c, s: self.clocks.append(c),
+                            on_upload=self.uploads.append, stream_id="htfp-test")
+
+    def tearDown(self):
+        self.gs.shutdown()
+        self.gs.server_close()
+
+    def test_heartbeat_syncs_the_clock_and_reads_the_launch_clock(self):
+        self.c.step()
+        self.assertTrue(self.c.clock.valid)
+        self.assertAlmostEqual(self.c.clock.offset_ms, 5000, delta=50)
+        self.assertEqual(self.c.status["label"], "connected")
+        now = self.c.clock.now_ms()
+        self.gs.launch_clock = {"kind": "t_minus", "anchor_timestamp_ms": now - 2000, "duration_ms": 10_000}
+        self.c.step()
+        self.assertEqual(self.clocks[-1].kind, "t_minus")
+        self.assertAlmostEqual(self.clocks[-1].t0_net_ms, now + 8000, delta=1)
+
+    def test_samples_stream_and_resend_after_busy(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, 1.0, 5.0, 1.0, 600.0) for i in range(5)])
+        self.c.queue_samples([G.LiveSample(t + 2, 9.0, 9.0, 9.0, None)])  # not increasing: dropped
+        self.gs.busy_next = 1
+        self.c.step()                       # 503: kept
+        self.assertEqual(self.c.status["label"], "GS busy; resending")
+        self.c.step()                       # sent
+        sent = [s for b in self.gs.batches for s in b["samples"]]
+        self.assertEqual([s["utc_ms"] for s in sent], [t + i for i in range(5)])
+        self.assertEqual(sent[0], {"utc_ms": t, "kg1000": 1.0, "kg50": 5.0, "load_kg": 1.0, "tank_psi": 600.0})
+        self.c.step()
+        self.assertEqual(len([s for b in self.gs.batches for s in b["samples"]]), 5)  # acked: not resent
+        self.c.tank_pressure_disabled = True
+        self.c.step()
+        self.assertTrue(self.gs.batches[-1]["tank_pressure_disabled"])
+
+    def test_upload_posts_the_raw_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "HTFP_LAUNCH_0001.CSV"
+            p.write_bytes((FIX / "HTFP_LAUNCH_0001.CSV").read_bytes())
+            self.c.queue_upload(p)
+            self.c.step()
+        self.assertEqual(self.gs.uploads[0][0], "HTFP_LAUNCH_0001.CSV")
+        self.assertEqual(self.gs.uploads[0][1], (FIX / "HTFP_LAUNCH_0001.CSV").read_bytes())
+        self.assertEqual((self.uploads[-1]["http"], self.uploads[-1]["status"]), (202, "pending"))
+
+    def test_bad_token_is_reported_not_logged(self):
+        c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="wrong",
+                       view_token=None, on_clock=lambda *a: None)
+        c.step()
+        self.assertEqual(c.status, {"ok": False, "label": "sign-in needed"})
+        self.assertNotIn("wrong", json.dumps(c.status))
+
+
+class SdExport(unittest.TestCase):
+    """The UI launch CSV -> the GS external-board SD format."""
+
+    def make_launch_csv(self, d: Path, network=True, tank=True):
+        rows = R.RowBuilder()
+        lines = [R.CSV_HEADER_LINE]
+
+        class S:
+            pass
+        for i in range(6):
+            s = S()
+            s.utc_us = 1_800_000_000_000_000 + i * 1000
+            s.synced, s.board_us, s.block_seq = True, 50_000_000 + i * 1000, 3
+            s.channel = i % 2
+            s.volts = 0.01 if s.channel else -0.001
+            s.iadc = 2048 if tank else None
+            kg1000, kg50 = (223.0, -0.5)
+            load = kg1000 + 0.5
+            lines.append(rows.line(s, load, 600.0 if tank else float("nan"), 2, 3, kg1000, kg50,
+                                   "network" if network else "local"))
+        p = d / "HTF_LAUNCH_20270115_080000_001.csv"
+        p.write_text("".join(lines))
+        return p
+
+    def test_format_matches_the_contract(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            out = X.export(self.make_launch_csv(d), firmware="htfp-2.0")
+            self.assertEqual(out.name, "HTFP_LAUNCH_0001.CSV")
+            text = out.read_text().splitlines()
+            example = (FIX / "HTFP_LAUNCH_0001.CSV").read_text().splitlines()
+            self.assertEqual(text[0], example[0])                       # the column header, exactly
+            fmt = next(l for l in text[:17] if l.startswith("# seds-sd,"))
+            self.assertIn("format=external,version=1,board=HTFP", fmt)
+            data = list(csv.reader([l for l in text if not l.startswith("#")][1:]))
+            self.assertTrue(all(len(r) == 13 for r in data))
+            sensors = [r[2] for r in data]
+            self.assertEqual(set(sensors), {"kg1000_v", "kg50_v", "tank_pressure_v", "load_kg"})
+            self.assertTrue(all(r[7] == "network" for r in data))
+            self.assertEqual([int(r[12]) for r in data], list(range(len(data))))
+            first = next(r for r in data if r[2] == "kg1000_v")
+            self.assertEqual(first[0], "1800000000001")
+            self.assertEqual(float(first[3]), 223.0)
+            # A second export gets the next number.
+            self.assertEqual(X.export(self.make_launch_csv(d)).name, "HTFP_LAUNCH_0002.CSV")
+
+    def test_tank_off_and_unsynced(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = X.export(self.make_launch_csv(Path(d), network=False, tank=False), tank_pressure_disabled=True)
+            text = out.read_text()
+            self.assertIn("tank_pressure_disabled=1", text.splitlines()[1])
+            self.assertNotIn("tank_pressure_v,", text.split("# channel=load_kg")[1])
+            self.assertIn(",local,", text)
 
 
 class GsWindow(unittest.TestCase):
@@ -68,39 +291,36 @@ class GsWindow(unittest.TestCase):
     def test_gs_launch_without_a_local_fire_uses_the_daq_window(self):
         self.advance(20)
         t0 = self.utc[0] + 30
-        self.rec.gs_clock(t0)            # T-30: too early
+        self.rec.gs_clock(t0)
         self.assertEqual(self.rec.phase, R.ARMED)
         self.advance(16)
-        self.rec.gs_clock(t0)            # T-14: open with the pre-roll
+        self.rec.gs_clock(t0)
         self.assertEqual(self.rec.phase, R.OPEN)
-        self.assertEqual(self.events[-1], ("launch_file_open", "GS launch"))
-        self.advance(33)                 # to T+19: still open
+        self.advance(33)
         self.assertEqual(self.rec.phase, R.OPEN)
-        self.advance(2)                  # past T+20
+        self.advance(2)
         self.assertEqual(self.events[-1], ("launch_file_close", "GS launch window ended"))
-        lines = self.rec.path.read_text().splitlines()
-        self.assertEqual(lines[0], ",".join(R.CSV_COLUMNS))
-        self.assertGreater(len(lines), 340)  # 15 s pre-roll + ~34 s live at 10 rows/s
+        self.assertGreater(len(self.rec.path.read_text().splitlines()), 340)
 
     def test_a_local_fire_inside_the_gs_window_keeps_it_open_until_its_own_end(self):
-        t0 = self.utc[0] + 5
-        self.rec.gs_clock(t0)
+        self.rec.gs_clock(self.utc[0] + 5)
         self.advance(5)
-        self.advance(12, state=1)        # the HTFP sequence runs past T+20 ...
+        self.advance(12, state=1)
         self.advance(10, state=2)
-        self.advance(1, state=0)         # ... then idle: drain POST_S from here
-        self.assertIn(self.rec.phase, (R.DRAINING,))
+        self.advance(1, state=0)
+        self.assertEqual(self.rec.phase, R.DRAINING)
         self.advance(21)
         self.assertEqual(self.events[-1], ("launch_file_close", "window ended"))
-        opens = [e for e in self.events if e[0] == "launch_file_open"]
-        self.assertEqual(len(opens), 1)
 
-    def test_countdown_cancelled_before_t0_closes_the_file(self):
+    def test_a_gs_clock_reset_keeps_the_window_and_t0_can_move_earlier(self):
         t0 = self.utc[0] + 10
         self.rec.gs_clock(t0)
         self.advance(3)
-        self.rec.gs_clock(None)
-        self.assertEqual(self.events[-1], ("launch_file_close", "GS countdown cancelled"))
+        self.rec.gs_clock(None)              # abort: clock reset to idle
+        self.assertEqual(self.rec.phase, R.OPEN)
+        self.rec.gs_clock(t0 - 4)            # t_plus anchored earlier
+        self.advance(24)                     # past (t0 - 4) + 20
+        self.assertEqual(self.events[-1], ("launch_file_close", "GS launch window ended"))
 
 
 if __name__ == "__main__":

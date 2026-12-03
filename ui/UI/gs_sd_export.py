@@ -1,0 +1,167 @@
+"""Write an HTFP launch file in the ground station's external-board SD format
+(GroundStation26 docs/integration/external-board-sd-format.md, format=external,
+version 1): the DAQ's SD long CSV, one sensor sample per row.
+
+Input: the UI's own launch CSV (recording.CSV_COLUMNS, one row per AD7193
+conversion). Output: HTFP_LAUNCH_<n>.CSV next to it, rows
+
+  kg1000_v  every ch1 conversion   value kg, raw_value AD7193 pin volts
+  kg50_v    every ch0 conversion   value kg, raw_value AD7193 pin volts
+  tank_pressure_v, load_kg  with every ch1 conversion (<= 1 kHz), unless the
+            tank PT is off at the source (then tank_pressure_disabled=1)
+
+timestamp_ms is the GS network UTC (time_source=network) when the row was on
+the GS clock, else the board's uptime ms (time_source=local, kept but never
+aligned by the station). Uncalibrated readings are left out.
+"""
+from __future__ import annotations
+
+import csv
+import math
+import re
+from pathlib import Path
+from typing import Optional
+
+COLUMNS = ("timestamp_ms,monotonic_ms,sensor,value,raw_adc_code,raw_value,calibrated_value,time_source,"
+           "adc_temperature_c,adc_temperature_code,uptime_ticks,uptime_frequency_hz,record_sequence")
+AD_VREF = 3.3
+AD_GAIN = 128
+IADC_FULL = 4095
+IADC_VREF = 3.3
+NAME_RE = re.compile(r"^HTFP_LAUNCH_(\d+)\.CSV$", re.IGNORECASE)
+
+
+def next_name(directory: Path) -> str:
+    n = 0
+    if directory.exists():
+        for p in directory.iterdir():
+            m = NAME_RE.match(p.name)
+            if m:
+                n = max(n, int(m.group(1)))
+    return f"HTFP_LAUNCH_{n + 1:04d}.CSV"
+
+
+def volts_to_ad_code(v: float) -> int:
+    """Inverse of htfp_protocol.ad_code_to_volts."""
+    return int(round((1.0 - v * AD_GAIN / AD_VREF) * 8388608.0))
+
+
+def _num(text: str) -> Optional[float]:
+    if text is None or text == "":
+        return None
+    try:
+        v = float(text)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _fmt(v: float, digits: int = 6) -> str:
+    s = f"{v:.{digits}f}".rstrip("0").rstrip(".")
+    return s if s not in ("", "-0") else "0"
+
+
+def calibration_line(cal_cfg: Optional[dict]) -> str:
+    """'# calibration,...' from the UI calibration file (informational)."""
+    keys = ["loadcell_input=adc_volts"]
+    chans = (cal_cfg or {}).get("extra_channels") or {}
+    for name, ch in (("kg1000", chans.get("ch1")), ("kg50", chans.get("ch0")), ("tank", chans.get("iadc"))):
+        if not ch:
+            continue
+        fit = ch.get("fit") or {}
+        lin = ch.get("linear") or {}
+        if (fit.get("type") or "linear").startswith("linear") and lin:
+            if name == "tank":
+                keys.append(f"tank_slope_psi_per_code={_fmt(float(lin.get('m', 0)), 9)}")
+                keys.append(f"tank_intercept_psi={_fmt(float(lin.get('b', 0)), 6)}")
+            else:
+                keys.append(f"{name}_slope={_fmt(float(lin.get('m', 0)), 6)}")
+                keys.append(f"{name}_intercept={_fmt(float(lin.get('b', 0)), 6)}")
+        if fit:
+            keys.append(f"{name}_fit={fit.get('type', 'linear')}")
+            for k in ("a", "b", "c", "d", "e", "x0"):
+                if fit.get(k) is not None:
+                    keys.append(f"{name}_{k}={_fmt(float(fit[k]), 9)}")
+        if ch.get("zero_raw") is not None:
+            keys.append(f"{name}_tare={_fmt(float(ch['zero_raw']), 9)}")
+    return "# calibration," + ",".join(keys)
+
+
+def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict] = None,
+           tank_pressure_disabled: bool = False, firmware: str = "", ad_rate_hz: float = 600.0) -> Optional[Path]:
+    """Convert one UI launch CSV. Returns the new file, or None when it had no
+    calibrated rows (nothing the GS could use)."""
+    src = Path(src)
+    out_dir = Path(out_dir or src.parent)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows: list[str] = []
+    seq = 0
+    any_network = False
+
+    def row(ts: int, mono: float, ticks: int, sensor: str, value: float, code, raw, source: str) -> None:
+        nonlocal seq
+        rows.append(",".join((str(ts), _fmt(mono, 3), sensor, _fmt(value), "" if code is None else str(code),
+                              "" if raw is None else _fmt(raw, 9), _fmt(value), source, "", "",
+                              str(ticks), "1000000", str(seq))))
+        seq += 1
+
+    with open(src, newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                board_us = int(r["board_us"])
+                ch = int(r["ad_channel"])
+            except (KeyError, ValueError):
+                continue
+            network = r.get("time_source") == "network"
+            utc = _num(r.get("utc_epoch_s"))
+            ts = int(round(utc * 1000.0)) if network and utc is not None else board_us // 1000
+            source = "network" if network and utc is not None else "local"
+            any_network |= source == "network"
+            mono = board_us / 1000.0
+            if ch == 1:
+                kg = _num(r.get("kg1000_kg"))
+                v = _num(r.get("ch1_v"))
+                if kg is not None:
+                    row(ts, mono, board_us, "kg1000_v", kg, None if v is None else volts_to_ad_code(v), v, source)
+                psi = _num(r.get("pressure_psi"))
+                raw = _num(r.get("pressure_raw"))
+                if not tank_pressure_disabled and psi is not None:
+                    row(ts, mono, board_us, "tank_pressure_v", psi, None if raw is None else int(raw),
+                        None if raw is None else raw * IADC_VREF / IADC_FULL, source)
+                load = _num(r.get("load_kg"))
+                if load is not None:
+                    row(ts, mono, board_us, "load_kg", load, None, None, source)
+            elif ch == 0:
+                kg = _num(r.get("kg50_kg"))
+                v = _num(r.get("ch0_v"))
+                if kg is not None:
+                    row(ts, mono, board_us, "kg50_v", kg, None if v is None else volts_to_ad_code(v), v, source)
+    if not rows:
+        return None
+
+    fmt = "# seds-sd,format=external,version=1,board=HTFP,tick_hz=1000000"
+    if firmware:
+        fmt += f",firmware={re.sub(r'[^A-Za-z0-9._-]', '', firmware)}"
+    if tank_pressure_disabled:
+        fmt += ",tank_pressure_disabled=1"
+    rate = int(round(ad_rate_hz / 2))
+    header = [
+        COLUMNS,
+        fmt,
+        "# seds-sd-records,kg1000_v:v=kg:a=code:r=V:c=kg,kg50_v:v=kg:a=code:r=V:c=kg,"
+        + ("" if tank_pressure_disabled else "tank_pressure_v:v=psig:a=code:r=V:c=psig,") + "load_kg:v=kg",
+        calibration_line(cal_cfg),
+        f"# channel=kg1000_v,source_node=HTFP,adc=AD7193,adc_channel=1,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
+        f"# channel=kg50_v,source_node=HTFP,adc=AD7193,adc_channel=0,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
+    ]
+    if not tank_pressure_disabled:
+        header.append(f"# channel=tank_pressure_v,source_node=HTFP,adc=STM32_ADC,raw_units=V,converted_units=psig,"
+                      f"sample_rate_hz={rate}")
+    header.append("# channel=load_kg,source_node=HTFP,derived=kg1000_plus_kg50_unloading,converted_units=kg")
+    if not any_network:
+        header.append("# note,no rows on the GS network clock (the HTFP UI was not synced to a ground station)")
+    dst = out_dir / next_name(out_dir)
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text("\n".join(header + rows) + "\n", encoding="ascii")
+    tmp.replace(dst)
+    return dst

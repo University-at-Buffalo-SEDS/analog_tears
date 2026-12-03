@@ -188,19 +188,42 @@ fields are kept up to date for older tools.
 
 Tests live in `../tests` (see the repository README).
 
-## Ground station link and tank pressure source
+## Ground station link
 
-- `--gs http://<gs>:<port>` (or `HTFP_GS_URL`) follows the ground station's
-  launch clock (`GET /api/launch_clock`, bearer token with view permission
-  from `HTFP_GS_TOKEN` or `--gs-token-file`; the token is never logged).
-  When the GS launches, the launch file opens from T0 − 15 s (with the
-  in-memory pre-roll) and closes at T0 + 20 s, the DAQ's launch-file window,
-  or later if the HTFP's own firing sequence is still running. A countdown
-  cancelled before T0 closes it. The header shows the GS link and T±.
-- Tank pressure: untick **Tank pressure from the HTFP PT** (or start with
-  `--no-tank-pt`) when the valve board provides the tank pressure. The UI
-  tells the board (CONFIG flag, applied while Idle and re-applied after a
-  board restart); the board stops sending the PT stream and the pressure
-  columns stay empty.
-- Upload of launch files to the GS and live thrust into the GS wait on the
-  GS endpoints (requested from the GS side).
+Follows the GS contract (GroundStation26 `docs/integration/htfp-live-ingest.md`
+and `docs/integration/external-board-sd-format.md`).
+
+| Option | Use |
+|---|---|
+| `--gs http://<station>` (or `HTFP_GS_URL`) | the station |
+| `--gs-upload-token-file` (or `HTFP_GS_UPLOAD_TOKEN`) | a board data upload token (`gsu1.…`, Admin › Board data upload tokens): live ingest, the launch clock from its replies, network time, launch-file upload |
+| `--gs-token-file` (or `HTFP_GS_TOKEN`) | a `view_data` token: launch clock and network time only (polling) when there is no upload token |
+
+Tokens are never logged.
+
+- **Network time.** The UI keeps the GS network clock (shortest round trip of
+  the last 10 replies) and sends the board's TIME_SYNC on it, so board
+  timestamps are GS network UTC. Rows count as `time_source=network` once that
+  clock has been good for 20 s (the board's sync window has followed it).
+- **1000 kg load** (`load_kg`): the GS definition, `ui/UI/thrust_load.py`:
+  `KG1000 + max(0, KG50_ref − KG50)`, KG50_ref the median KG50 over
+  T0 − 3.0 … T0 − 0.2 s while T0 − 0.2 s ≤ t ≤ T0 + 20 s, else 0 (the tare).
+  T0 is the GS launch clock's; without a GS the HTFP's own pilot-valve opening
+  stands in. A stale KG50 (> 250 ms) makes the load invalid; an HTFP with no
+  calibrated 50 kg cell uses the 1000 kg cell alone.
+- **Launch file.** The GS launch opens it from T0 − 15 s (with the pre-roll)
+  to T0 + 20 s, the DAQ's window, or later while the HTFP sequence runs; a GS
+  clock reset keeps the window; a T0 that moves earlier moves the close. On
+  close the UI writes `Data/LAUNCH/HTFP_LAUNCH_<n>.CSV` in the GS
+  external-board SD format (`ui/UI/gs_sd_export.py`) and, with an upload
+  token, uploads it (`POST /api/board_sd/uploads`; `pending` until the GS
+  capture is saved, then matched automatically and merged into the burn
+  report).
+- **Live.** Every 150 ms the UI posts the new samples (1000 kg, 50 kg, load,
+  tank psi) to `POST /api/ingest/live/HTFP`; an empty batch is the heartbeat.
+  The GS shows them in Data › Loadcell › HTFP and records them.
+- **Tank pressure.** Untick **Tank pressure from the HTFP PT** (or
+  `--no-tank-pt`) when the valve board provides it: the board stops the PT
+  stream, the live batches and the SD file say `tank_pressure_disabled`, and
+  the GS keeps the valve board PT. The GS picks one tank source per fire
+  (the valve board PT when healthy, else the HTFP's).

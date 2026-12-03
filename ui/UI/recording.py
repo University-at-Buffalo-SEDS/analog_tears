@@ -26,7 +26,7 @@ from queue import Empty, Queue
 from typing import Callable, Optional
 
 CSV_COLUMNS = [
-    "utc_iso", "utc_epoch_s", "time_synced", "board_us", "block_seq", "ad_channel",
+    "utc_iso", "utc_epoch_s", "time_synced", "time_source", "board_us", "block_seq", "ad_channel",
     "ch0_v", "ch1_v", "kg1000_kg", "kg50_kg", "load_kg", "pressure_raw", "pressure_psi", "state", "outputs",
 ]
 CSV_HEADER_LINE = ",".join(CSV_COLUMNS) + "\n"
@@ -51,15 +51,16 @@ class RowBuilder:
         self.ch1_v: Optional[float] = None
 
     def line(self, s, load_kg: float, psi: float, state: int, outputs: int,
-             kg1000: float = math.nan, kg50: float = math.nan) -> str:
+             kg1000: float = math.nan, kg50: float = math.nan, time_source: str = "local") -> str:
         """load_kg is the 1000 kg reading with the KG50 unloading added
-        (calibration.kg1000_with_kg50_unloading); kg1000/kg50 are the cells."""
+        (thrust_load.ThrustLoad, the GS definition); kg1000/kg50 are the cells.
+        time_source is "network" when utc is on the GS network clock."""
         if s.channel == 0:
             self.ch0_v = s.volts
         elif s.channel == 1:
             self.ch1_v = s.volts
         return ",".join((
-            utc_iso(s.utc_us), f"{s.utc_us / 1e6:.6f}", "1" if s.synced else "0", str(s.board_us),
+            utc_iso(s.utc_us), f"{s.utc_us / 1e6:.6f}", "1" if s.synced else "0", time_source, str(s.board_us),
             str(s.block_seq), str(s.channel), _f(self.ch0_v, ".9e"), _f(self.ch1_v, ".9e"),
             _f(kg1000, ".4f"), _f(kg50, ".4f"), _f(load_kg, ".4f"), "" if s.iadc is None else str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
         )) + "\n"
@@ -351,15 +352,14 @@ class LaunchRecorder:
         DAQ's launch-file window."""
         now = self._utc_now()
         if t0_utc is None:
-            if (self._gs_t0_utc is not None and self._gs_t0_utc > now and self._file is not None
-                    and self._state in (0, 4)):
-                self._close("GS countdown cancelled")
-            self._gs_t0_utc = None
+            # A GS clock reset (e.g. after an abort) keeps a window already
+            # opened until its T0 + POST_S, as the DAQ does.
             return
         self._gs_t0_utc = t0_utc
         if now < t0_utc - self.PRE_ROLL_S or now > t0_utc + self.POST_S:
             return
-        self._gs_until_utc = max(self._gs_until_utc or 0.0, t0_utc + self.POST_S)
+        # T0 can move earlier once (t_minus -> t_plus): the latest T0 decides.
+        self._gs_until_utc = t0_utc + self.POST_S
         if self.phase in (ARMED, DRAINING):
             self.trigger("GS launch")
         elif self.phase == CLOSED and self._file is None:

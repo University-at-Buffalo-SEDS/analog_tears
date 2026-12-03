@@ -348,7 +348,9 @@ class ChannelEval:
 
 
 def kg1000_with_kg50_unloading(kg1000: float, kg50: float) -> float:
-    """The 1000 kg reading, as the ground station and DAQ count it.
+    """The 1000 kg reading outside a fire window (no launch T0), where the GS
+    definition reduces to kg1000 + max(0, -kg50). The live value with the
+    pre-ignition KG50 reference is thrust_load.ThrustLoad.
 
     The rocket hangs from the 50 kg cell (ch0), and thrust fully unloads it
     before the 1000 kg cell (ch1) takes any load. So a negative KG50 reading

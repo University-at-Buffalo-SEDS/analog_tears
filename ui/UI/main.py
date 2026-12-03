@@ -9,6 +9,7 @@ recording and launch files, and hands the GUI batched samples and status.
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import os
 import queue
@@ -25,8 +26,10 @@ from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
 import rfd_modem
-from calibration import Calibration, kg1000_with_kg50_unloading
+from calibration import Calibration
 import gs_link
+import gs_sd_export
+from thrust_load import ThrustLoad
 from link import LinkDecoder
 from radio import Radio, is_sim_port
 from recording import CSV_HEADER_LINE, CsvSpooler, LaunchRecorder, RowBuilder
@@ -68,7 +71,8 @@ class RadioWorker(QtCore.QThread):
                  radio_check: bool = True, profile_path: Path = DEFAULT_PROFILE,
                  sim_rate_hz: Optional[float] = None, sim_loss: float = 0.0,
                  data_dir: Path = DATA_DIR, tank_pt: bool = True,
-                 gs_url: Optional[str] = None, gs_token: Optional[str] = None, parent=None):
+                 gs_url: Optional[str] = None, gs_token: Optional[str] = None,
+                 gs_upload_token: Optional[str] = None, parent=None):
         super().__init__(parent)
         self._com_port = com_port
         self._baudrate = int(baudrate)
@@ -87,12 +91,21 @@ class RadioWorker(QtCore.QThread):
         # Tank PT stream wanted from the board (off when the valve board has the PT).
         self._tank_pt = bool(tank_pt)
         self._tank_pt_sent_at = 0.0
-        # Ground station: follow its launch clock (gs_link.py).
-        self._gs_clock = None
+        # Ground station (gs_link.py): launch clock, network time, live
+        # ingest and the launch-file upload.
+        self._gs: Optional[gs_link.GsClient] = None
         if gs_url:
-            from gs_link import GsLaunchClock
-            self._gs_clock = GsLaunchClock(gs_url, gs_token,
-                                           lambda clock, st: self._inbox.put(("gs_clock", clock, st)))
+            self._gs = gs_link.GsClient(
+                gs_url, upload_token=gs_upload_token, view_token=gs_token,
+                on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
+                on_upload=lambda d: self._inbox.put(("gs_upload", d)))
+        self._gs_t0_net_ms: Optional[float] = None
+        self._gs_kind = "idle"
+        self._last_upload: Optional[dict] = None
+        # The 1000 kg load with the KG50 unloading (the GS definition).
+        self._thrust = ThrustLoad()
+        self._last_sample_ms: Optional[float] = None
+        self._firmware = ""
         # commands
         self._seq = 0
         self._pending: dict[int, tuple[str, bool, float]] = {}
@@ -178,11 +191,19 @@ class RadioWorker(QtCore.QThread):
                 elif kind == "config":
                     self._send_config(msg[1])
                 elif kind == "gs_clock":
-                    clock, st = msg[1], msg[2]
-                    self.launch.gs_clock(clock.t0_utc_s)
-                    self.gs_status.emit({**st, "kind": clock.kind, "t0_utc_s": clock.t0_utc_s})
+                    self._on_gs_clock(msg[1])
+                elif kind == "gs_upload":
+                    d = msg[1]
+                    self._last_upload = d
+                    text = f"GS upload {d.get('file')}: {d.get('status')}" + (
+                        f" ({d.get('message')})" if d.get("message") else "")
+                    self._log_event("info", "gs_upload", text, extra={k: d.get(k) for k in
+                                    ("file", "status", "http", "upload_id", "capture")})
+                    self.status.emit(text)
                 elif kind == "tank_pt":
                     self._tank_pt = msg[1]
+                    if self._gs is not None:
+                        self._gs.tank_pressure_disabled = not msg[1]
                     self._tank_pt_sent_at = 0.0
                     self._log_event("info", "tank_pt", "HTFP" if msg[1] else "off (valve board)")
                     self.status.emit("Tank pressure: HTFP PT" if msg[1] else "Tank pressure: HTFP PT off (valve board)")
@@ -316,8 +337,9 @@ class RadioWorker(QtCore.QThread):
     def run(self) -> None:
         self._spooler.start()
         self._reload_calibration()
-        if self._gs_clock is not None:
-            self._gs_clock.start()
+        if self._gs is not None:
+            self._gs.tank_pressure_disabled = not self._tank_pt
+            self._gs.start()
         connected = False
         last_status_msg = ""
         last_sync = 0.0
@@ -352,19 +374,21 @@ class RadioWorker(QtCore.QThread):
                 now = time.monotonic()
                 try:
                     if now - last_sync >= self.TIME_SYNC_PERIOD_S:
-                        self.radio.write(P.encode_time_sync(time.time_ns() // 1000))
+                        # One-way sync on the GS network clock when connected.
+                        self.radio.write(P.encode_time_sync(self._now_us()))
                         last_sync = now
                     data = self.radio.read()
                 except ConnectionError as e:
                     self.status.emit(f"Serial error: {e}")
                     continue
                 if data:
-                    host_utc_us = time.time_ns() // 1000
+                    host_utc_us = self._now_us()
                     for ev in self.decoder.feed(data, host_utc_us, time.monotonic()):
                         if ev.kind == "block":
                             self._handle_samples(ev.samples, batch)
                         elif ev.kind == "status":
                             st = ev.value
+                            self._local_t0(st)
                             self._state, self._outputs = st.state, st.outputs
                             self.launch.on_state(st.state)
                             self._reconcile_tank_pt(st)
@@ -372,7 +396,9 @@ class RadioWorker(QtCore.QThread):
                         elif ev.kind == "ack":
                             self._handle_ack(ev.value)
                         elif ev.kind == "hello":
-                            self.hello.emit(ev.value)
+                            h = ev.value
+                            self._firmware = f"htfp-{h.fw_major}.{h.fw_minor}"
+                            self.hello.emit(h)
                             self._log_event("info", "hello", f"fw {ev.value.fw_major}.{ev.value.fw_minor}",
                                             extra={"radio_result": ev.value.radio_result, "baud": ev.value.baud,
                                                    "profile": ev.value.profile})
@@ -402,8 +428,8 @@ class RadioWorker(QtCore.QThread):
                     self.recording.emit(self._recording_snapshot())
                     last_stats = now
         finally:
-            if self._gs_clock is not None:
-                self._gs_clock.stop()
+            if self._gs is not None:
+                self._gs.stop()
             try:
                 self._stop_logging(quiet=True)
             except Exception:
@@ -446,14 +472,32 @@ class RadioWorker(QtCore.QThread):
         lines_for_log = []
         now = time.monotonic()
         logging = self._logging_enabled and not self._logging_paused
+        # Rows count as GS network time once the GS clock has been good long
+        # enough for the board's 16-sample sync window to follow it.
+        network = self._gs is not None and self._gs.clock.settled(20.0)
+        live: list[gs_link.LiveSample] = []
+        thrust = self._thrust
         for s in samples:
+            t_ms = s.utc_us / 1000.0
+            self._last_sample_ms = t_ms
             ch1_v = s.volts if s.channel == 1 else rows.ch1_v
             ch0_v = s.volts if s.channel == 0 else rows.ch0_v
             kg1000 = cal.ch1(ch1_v) if ch1_v is not None else float("nan")
-            kg50 = cal.ch0(ch0_v) if ch0_v is not None else float("nan")
-            load = kg1000_with_kg50_unloading(kg1000, kg50)
+            if s.channel == 0:
+                thrust.add_kg50(t_ms, cal.ch0(s.volts))
+            if cal.ch0.valid:
+                kg50 = thrust.kg50_at(t_ms)
+                load = thrust.load(t_ms, kg1000)
+            else:
+                # No calibrated 50 kg cell on this HTFP: the 1000 kg cell alone
+                # (the GS rule "no KG50 sample, invalid" is for a stale cell).
+                kg50, load = float("nan"), kg1000
             psi = cal.iadc(s.iadc) if s.iadc is not None else float("nan")
-            line = rows.line(s, load, psi, state, outputs, kg1000, kg50)
+            source = "network" if network and s.synced else "local"
+            line = rows.line(s, load, psi, state, outputs, kg1000, kg50, source)
+            if (source == "network" and s.channel == 1 and math.isfinite(load) and math.isfinite(kg50)):
+                live.append(gs_link.LiveSample(int(t_ms), kg1000, kg50, load,
+                                               psi if self._tank_pt and math.isfinite(psi) else None))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:
@@ -470,6 +514,8 @@ class RadioWorker(QtCore.QThread):
             batch["ch0_kg"].append(kg50)
             batch["psi"].append(psi)
         self.launch.add_lines(lines_for_launch)
+        if live and self._gs is not None:
+            self._gs.queue_samples(live)
         if lines_for_log:
             self._spooler.enqueue_lines(lines_for_log)
 
@@ -602,8 +648,63 @@ class RadioWorker(QtCore.QThread):
             except Exception:
                 pass
 
+    # ------------------------------------------------------------------
+    # Ground station
+    # ------------------------------------------------------------------
+    def _now_us(self) -> int:
+        """UTC µs on the GS network clock when connected, else the host's."""
+        if self._gs is not None:
+            net = self._gs.clock.now_ms()
+            if net is not None:
+                return int(net * 1000)
+        return time.time_ns() // 1000
+
+    def _on_gs_clock(self, clock: "gs_link.GsClock") -> None:
+        self._gs_kind = clock.kind
+        if clock.t0_net_ms is not None:
+            self._gs_t0_net_ms = clock.t0_net_ms
+            self._thrust.set_t0(clock.t0_net_ms)
+            host_ms = self._gs.clock.to_host_ms(clock.t0_net_ms) if self._gs is not None else None
+            self.launch.gs_clock(None if host_ms is None else host_ms / 1000.0)
+        st = dict(self._gs.status) if self._gs is not None else {"ok": False, "label": "off"}
+        net_now = self._gs.clock.now_ms() if self._gs is not None else None
+        st.update(kind=clock.kind, t_rel_s=None if clock.t0_net_ms is None or net_now is None
+                  else (net_now - clock.t0_net_ms) / 1000.0,
+                  tank_source=(self._gs.tank_pressure_source if self._gs is not None else None))
+        self.gs_status.emit(st)
+
+    def _local_t0(self, st) -> None:
+        """Without a GS T0, the HTFP's own pilot-valve opening is T0 (the GS's
+        T+ anchor is the earlier of the countdown end and the pilot opening)."""
+        if self._gs_t0_net_ms is not None and self._gs_kind != "idle":
+            return
+        if st.state == 2 and self._state != 2 and self._last_sample_ms is not None:
+            from htfp_protocol import STATE_NAMES  # noqa: F401  (state 2 = pilot open)
+            opened_ago_ms = max(0, st.fire_ms - 5000)
+            self._thrust.set_t0(self._last_sample_ms - opened_ago_ms)
+
+    def _export_launch_file(self, path: str) -> None:
+        try:
+            out = gs_sd_export.export(Path(path), cal_cfg=self._cal.cfg,
+                                      tank_pressure_disabled=not self._tank_pt, firmware=self._firmware)
+        except Exception as e:
+            self._log_event("error", "gs_export_failed", f"{Path(path).name}: {e}")
+            self.status.emit(f"GS-format export failed: {e}")
+            return
+        if out is None:
+            self.status.emit("GS-format launch file not written: no calibrated rows")
+            return
+        self._log_event("info", "gs_export", f"{out.name} written", extra={"path": str(out), "from": path})
+        if self._gs is not None and self._gs._upload_token:
+            self._gs.queue_upload(out)
+            self.status.emit(f"{out.name} written; uploading to the ground station")
+        else:
+            self.status.emit(f"{out.name} written (GS format)")
+
     def _on_launch_event(self, kind: str, message: str, extra: dict) -> None:
         self._log_event("info", kind, message, extra)
+        if kind == "launch_file_close" and extra.get("path"):
+            self._export_launch_file(extra["path"])
         try:
             d = self._data_dir / "LAUNCH"
             d.mkdir(parents=True, exist_ok=True)
@@ -633,7 +734,10 @@ def main() -> None:
     parser.add_argument("--gs", default=os.environ.get("HTFP_GS_URL"),
                         help="Ground station URL (e.g. http://gs.local:3000): its launch clock opens the launch file")
     parser.add_argument("--gs-token-file", default=None,
-                        help="File holding the GS bearer token (or set HTFP_GS_TOKEN); never logged")
+                        help="File with a GS view_data token (or HTFP_GS_TOKEN): launch clock without an upload token")
+    parser.add_argument("--gs-upload-token-file", default=None,
+                        help="File with a GS board data upload token, gsu1.… (or HTFP_GS_UPLOAD_TOKEN): "
+                             "live ingest, launch clock and the launch-file upload; never logged")
     parser.add_argument("--no-tank-pt", action="store_true",
                         help="Turn the HTFP tank PT stream off (the valve board provides the tank pressure)")
     parser.add_argument("--csv", default=str(DATA_DIR / "HTF_Data.csv"), help="Default session CSV filename")
@@ -663,7 +767,9 @@ def main() -> None:
                          radio_check=not args.no_radio_check, profile_path=profile_path,
                          sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss,
                          tank_pt=not args.no_tank_pt, gs_url=args.gs,
-                         gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None)
+                         gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None,
+                         gs_upload_token=gs_link.read_token(args.gs_upload_token_file, "HTFP_GS_UPLOAD_TOKEN")
+                         if args.gs else None)
     win = MainWindow(worker=worker, port_label="SIM" if is_sim_port(com_port) else com_port)
     win.set_filename(args.csv)
     win.set_calibration_filename(str(Path(args.calibration)))

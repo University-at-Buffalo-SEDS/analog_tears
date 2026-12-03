@@ -615,11 +615,13 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.pyqtSlot(object)
     def on_gs_status(self, st: dict) -> None:
         label = st.get("label", "")
-        t0 = st.get("t0_utc_s")
-        if st.get("ok") and t0 is not None:
-            dt = time.time() - t0
-            label = f"T{'+' if dt >= 0 else '-'}{abs(dt):.0f} s"
+        rel = st.get("t_rel_s")
+        if st.get("ok") and st.get("kind") != "idle" and rel is not None:
+            label = f"T{'+' if rel >= 0 else '-'}{abs(rel):.0f} s · {label}"
         self.metrics["gs"].set(label, "ok" if st.get("ok") else "danger")
+        src = st.get("tank_source") or {}
+        if src:
+            self.metrics["gs"].setToolTip(f"Fire tank pressure: {src.get('source')} ({src.get('reason')})")
 
     def on_board_status(self, st: P.Status) -> None:
         prev_state = self._status.state if self._status else None
