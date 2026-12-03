@@ -1,638 +1,517 @@
-# gui.py
+"""HTFP main window: board/link status strip, live plots, commands, recording,
+launch files and calibration access. Styled with theme.py (ground-station look)."""
 from __future__ import annotations
 
-import json
 import hashlib
 import hmac
+import json
 import math
-import socket
-import subprocess
-import sys
 import time
 from datetime import datetime
-from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Callable, Tuple
+from typing import Callable, Optional
 
+import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
+import htfp_protocol as P
+import theme as T
+from theme import Metric, button, card, label, set_prop
 
 IGNITER_AUTH_FILE = Path(__file__).with_name("igniter_auth.json")
 
+STATE_TONES = {0: "muted", 1: "warn", 2: "danger", 3: "warn", 4: "info"}
+RADIO_TONES = {"ok": "ok", "fixed": "ok", "no_modem": "danger", "not_sik": "danger", "mismatch": "danger",
+               "skipped": "muted", "pending": "muted", "running": "info", "no_profile": "warn"}
+BOARD_RADIO_KEYS = {0: "pending", 1: "ok", 2: "fixed", 3: "no_modem", 4: "not_sik", 5: "mismatch"}
+OUTPUT_NAMES = {"I": "Igniter", "P": "Pilot", "T": "Tanks", "S": "Spare"}
 
-@dataclass(frozen=True)
-class _CalPoint:
-    weight: float
-    ch0_raw: float
-    ch1_raw: float
+
+def _fmt_bytes(n: float) -> str:
+    n = float(n)
+    for unit in ("B", "kB", "MB", "GB"):
+        if abs(n) < 1000 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000.0
+    return f"{n:.1f} GB"
 
 
-class _CalibrationDialog(QtWidgets.QDialog):
-    def __init__(
-        self,
-        *,
-        channel: int,
-        samples_per_point: int,
-        start_capture,
-        existing_points: list[_CalPoint],
-        parent=None,
-    ):
-        super().__init__(parent)
-        self.setWindowTitle(f"Calibrate Ch{channel}")
-        self.setModal(False)
-        self.setWindowModality(QtCore.Qt.WindowModality.NonModal)
-        self.resize(420, 320)
+def _fmt_age(s: Optional[float]) -> str:
+    if s is None:
+        return "—"
+    if s < 1:
+        return f"{s * 1000:.0f} ms"
+    if s < 120:
+        return f"{s:.1f} s"
+    return f"{s / 60:.0f} min"
 
-        self._channel = channel
-        self._samples_per_point = samples_per_point
-        self._start_capture = start_capture
-        self._points: list[_CalPoint] = list(existing_points)
-        self._capturing = False
-        self._current_weight: Optional[float] = None
 
-        layout = QtWidgets.QVBoxLayout(self)
+def _f(v: Optional[float], fmt: str, unit: str = "") -> str:
+    if v is None or (isinstance(v, float) and not math.isfinite(v)):
+        return "—"
+    return format(v, fmt) + (f" {unit}" if unit else "")
 
-        self.info_lbl = QtWidgets.QLabel(
-            "Step 1 sets the 0 kg point. After that you can enter positive or negative kg values."
-        )
-        layout.addWidget(self.info_lbl)
 
-        self.list = QtWidgets.QListWidget()
-        layout.addWidget(self.list, stretch=1)
+class Series:
+    """Fixed-capacity ring of float samples with a parallel time axis."""
 
-        edit_row = QtWidgets.QHBoxLayout()
-        layout.addLayout(edit_row)
-        self.edit_btn = QtWidgets.QPushButton("Edit selected")
-        self.edit_btn.clicked.connect(self._edit_selected)
-        edit_row.addWidget(self.edit_btn)
-        self.delete_btn = QtWidgets.QPushButton("Delete selected")
-        self.delete_btn.clicked.connect(self._delete_selected)
-        edit_row.addWidget(self.delete_btn)
-        self.reset_btn = QtWidgets.QPushButton("Reset sequence")
-        self.reset_btn.clicked.connect(self._reset_sequence)
-        edit_row.addWidget(self.reset_btn)
-        edit_row.addStretch(1)
+    def __init__(self, capacity: int) -> None:
+        self.cap = int(capacity)
+        self.t = np.zeros(self.cap)
+        self.y = np.zeros(self.cap)
+        self.n = 0
+        self.i = 0
 
-        btn_row = QtWidgets.QHBoxLayout()
-        layout.addLayout(btn_row)
+    def clear(self) -> None:
+        self.n = 0
+        self.i = 0
 
-        self.next_btn = QtWidgets.QPushButton("Capture next point")
-        self.next_btn.clicked.connect(self._on_next)
-        btn_row.addWidget(self.next_btn)
-
-        self.finish_btn = QtWidgets.QPushButton("Finish")
-        self.finish_btn.setEnabled(len(self._points) >= 3)
-        self.finish_btn.clicked.connect(self.accept)
-        btn_row.addWidget(self.finish_btn)
-
-        self.cancel_btn = QtWidgets.QPushButton("Cancel")
-        self.cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(self.cancel_btn)
-
-        self.status_lbl = QtWidgets.QLabel("Status: —")
-        layout.addWidget(self.status_lbl)
-
-        self._refresh_list()
-
-    def points(self) -> list[_CalPoint]:
-        return list(self._points)
-
-    def _refresh_list(self) -> None:
-        self.list.clear()
-        if not self._points:
-            self.list.addItem("(no points yet)")
+    def extend(self, t: np.ndarray, y: np.ndarray) -> None:
+        m = len(t)
+        if m == 0:
             return
-        for p in self._points:
-            raw = p.ch0_raw if self._channel == 0 else p.ch1_raw
-            self.list.addItem(f"{p.weight:g} kg → raw {raw:.6g}")
-        self.finish_btn.setEnabled(len(self._points) >= 3 and not self._capturing)
-
-    def _on_next(self) -> None:
-        if self._capturing:
-            return
-
-        if not self._points:
-            weight = 0.0
+        if m >= self.cap:
+            t, y, m = t[-self.cap:], y[-self.cap:], self.cap
+        end = self.i + m
+        if end <= self.cap:
+            self.t[self.i:end] = t
+            self.y[self.i:end] = y
         else:
-            dlg = QtWidgets.QInputDialog(self)
-            dlg.setWindowTitle("Next calibration point")
-            dlg.setLabelText("Enter next weight (kg):")
-            dlg.setDoubleDecimals(2)
-            dlg.setDoubleRange(-10000.0, 10000.0)
-            dlg.setDoubleValue(float(self._points[-1].weight))
-            dlg.setWindowModality(QtCore.Qt.WindowModality.NonModal)
+            k = self.cap - self.i
+            self.t[self.i:] = t[:k]
+            self.y[self.i:] = y[:k]
+            self.t[: m - k] = t[k:]
+            self.y[: m - k] = y[k:]
+        self.i = end % self.cap
+        self.n = min(self.cap, self.n + m)
 
-            def on_accept() -> None:
-                w = dlg.doubleValue()
-                self._begin_capture(float(w))
+    def arrays(self) -> tuple[np.ndarray, np.ndarray]:
+        if self.n < self.cap:
+            return self.t[: self.n], self.y[: self.n]
+        return np.concatenate((self.t[self.i:], self.t[: self.i])), np.concatenate((self.y[self.i:], self.y[: self.i]))
 
-            def on_reject() -> None:
-                self.status_lbl.setText("Status: canceled")
+    def window(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
+        t, y = self.arrays()
+        if not len(t):
+            return t, y
+        i0 = int(np.searchsorted(t, t[-1] - seconds))
+        return t[i0:], y[i0:]
 
-            dlg.accepted.connect(on_accept)
-            dlg.rejected.connect(on_reject)
-            dlg.open()
-            return
 
-        self._begin_capture(weight)
-
-    def _begin_capture(self, weight: float) -> None:
-        if self._capturing:
-            return
-
-        prompt = (
-            f"Place {weight:g} kg on Ch{self._channel}.\n\n"
-            f"Keep the load steady, then click OK to capture {self._samples_per_point} samples."
-        )
-        msg = QtWidgets.QMessageBox(self)
-        msg.setWindowTitle(f"Calibrate Ch{self._channel}")
-        msg.setText(prompt)
-        msg.setStandardButtons(
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No
-        )
-        msg.setDefaultButton(QtWidgets.QMessageBox.StandardButton.Yes)
-        msg.setWindowModality(QtCore.Qt.WindowModality.NonModal)
-
-        def on_result(result: int) -> None:
-            if result != int(QtWidgets.QMessageBox.StandardButton.Yes):
-                self.status_lbl.setText("Status: canceled")
-                return
-
-            self._capturing = True
-            self._current_weight = weight
-            self.next_btn.setEnabled(False)
-            self.finish_btn.setEnabled(False)
-            self.status_lbl.setText(
-                f"Status: capturing {self._samples_per_point} samples at {weight:g} kg..."
-            )
-
-            def on_done(avg_raw: float) -> None:
-                if self._channel == 0:
-                    self._points.append(_CalPoint(weight=weight, ch0_raw=avg_raw, ch1_raw=0.0))
-                else:
-                    self._points.append(_CalPoint(weight=weight, ch0_raw=0.0, ch1_raw=avg_raw))
-
-                self._capturing = False
-                self._current_weight = None
-                self.next_btn.setEnabled(True)
-                self.finish_btn.setEnabled(len(self._points) >= 3)
-                self.status_lbl.setText(f"Status: captured {weight:g} kg (avg raw={avg_raw:.6g})")
-                self._refresh_list()
-
-            def on_progress(count: int, total: int) -> None:
-                if self._capturing and self._current_weight is not None:
-                    self.status_lbl.setText(
-                        f"Status: capturing {count}/{total} samples at {self._current_weight:g} kg..."
-                    )
-
-            self._start_capture(self._channel, on_done, on_progress)
-
-        msg.finished.connect(on_result)
-        msg.open()
-
-    def _edit_selected(self) -> None:
-        if not self._points:
-            self.status_lbl.setText("Status: no points to edit")
-            return
-        row = self.list.currentRow()
-        if row < 0 or row >= len(self._points):
-            self.status_lbl.setText("Status: select a point to edit")
-            return
-        p = self._points[row]
-
-        dlg = QtWidgets.QInputDialog(self)
-        dlg.setWindowTitle("Edit point weight")
-        dlg.setLabelText("Enter weight (kg):")
-        dlg.setDoubleDecimals(2)
-        dlg.setDoubleRange(-10000.0, 10000.0)
-        dlg.setDoubleValue(float(p.weight))
-        dlg.setWindowModality(QtCore.Qt.WindowModality.NonModal)
-
-        def on_accept() -> None:
-            w = float(dlg.doubleValue())
-            if self._channel == 0:
-                self._points[row] = _CalPoint(weight=w, ch0_raw=p.ch0_raw, ch1_raw=0.0)
-            else:
-                self._points[row] = _CalPoint(weight=w, ch0_raw=0.0, ch1_raw=p.ch1_raw)
-            self.status_lbl.setText(f"Status: updated point to {w:g} kg")
-            self._refresh_list()
-
-        def on_reject() -> None:
-            self.status_lbl.setText("Status: edit canceled")
-
-        dlg.accepted.connect(on_accept)
-        dlg.rejected.connect(on_reject)
-        dlg.open()
-
-    def _delete_selected(self) -> None:
-        if not self._points:
-            self.status_lbl.setText("Status: no points to delete")
-            return
-        row = self.list.currentRow()
-        if row < 0 or row >= len(self._points):
-            self.status_lbl.setText("Status: select a point to delete")
-            return
-        p = self._points[row]
-        ok = QtWidgets.QMessageBox.question(
-            self,
-            "Delete point",
-            f"Delete {p.weight:g} kg point?",
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-            QtWidgets.QMessageBox.StandardButton.No,
-        )
-        if ok != QtWidgets.QMessageBox.StandardButton.Yes:
-            return
-        del self._points[row]
-        self.status_lbl.setText("Status: point deleted")
-        self._refresh_list()
-
-    def _reset_sequence(self) -> None:
-        if not self._points:
-            self.status_lbl.setText("Status: already empty")
-            return
-        ok = QtWidgets.QMessageBox.question(
-            self,
-            "Reset sequence",
-            "Clear all calibration points and restart?",
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-            QtWidgets.QMessageBox.StandardButton.No,
-        )
-        if ok != QtWidgets.QMessageBox.StandardButton.Yes:
-            return
-        self._points.clear()
-        self.status_lbl.setText("Status: sequence reset")
-        self._refresh_list()
+def ema(y: np.ndarray, alpha: float, state: Optional[float]) -> tuple[np.ndarray, Optional[float]]:
+    out = np.empty_like(y)
+    s = state
+    for k, v in enumerate(y):
+        if not math.isfinite(v):
+            out[k] = v
+            continue
+        s = v if s is None else (1 - alpha) * s + alpha * v
+        out[k] = s
+    return out, s
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    # logging control signals (GUI -> worker)
-    start_saving = QtCore.pyqtSignal(str)     # filename
+    start_saving = QtCore.pyqtSignal(str)
     stop_saving = QtCore.pyqtSignal()
-    pause_saving = QtCore.pyqtSignal(bool)    # True=paused, False=running
-    save_last_10s = QtCore.pyqtSignal(str)    # filename
+    pause_saving = QtCore.pyqtSignal(bool)
+    save_last_10s = QtCore.pyqtSignal(str)
     calibration_saved = QtCore.pyqtSignal()
-    raw_stream_enabled = QtCore.pyqtSignal(bool)
-    sample_consumed = QtCore.pyqtSignal()
-    display_raw_values = QtCore.pyqtSignal(bool)
+    calibration_path_changed = QtCore.pyqtSignal(str)
     ui_state_changed = QtCore.pyqtSignal(str)
 
-    def __init__(
-        self,
-        *,
-        history: int = 120000,  # max samples stored (raw + filtered)
-        initial_window_seconds: float = 10.0,
-        send_command: Optional[Callable[[str, bool], object]] = None,
-        parent=None,
-    ):
+    HISTORY_SECONDS = 600
+
+    def __init__(self, *, worker=None, send_command: Optional[Callable[[str, bool], object]] = None,
+                 port_label: str = "", history: int = 720_000, initial_window_seconds: float = 10.0, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Serial Telemetry Viewer")
-
-        # UI state
-        self._paused = False                 # display pause
-        self._saving_active = False          # saving on/off
-        self._saving_paused = False          # saving paused/unpaused
-
-        self._history = int(history)
+        self.worker = worker
+        self._send_command = send_command or (worker.send_command if worker is not None else None)
+        self.setWindowTitle(f"HTFP — {port_label}" if port_label else "HTFP")
+        self._port_label = port_label
+        self._paused = False
+        self._saving_active = False
+        self._saving_paused = False
+        self._link_connected = False
         self._window_seconds = float(initial_window_seconds)
         self._default_window_seconds = float(initial_window_seconds)
-        self._send_command = send_command
-        self._plot_refresh_interval_s = 1.0 / 120.0
-        self._last_plot_refresh_mono = 0.0
-        self._stats_refresh_interval_s = 1.0 / 8.0
-        self._last_stats_refresh_mono = 0.0
-        self._max_sample_lag_s = 0.080
-        self._max_raw_lag_s = 0.300
-        self._no_data_synth_delay_s = 0.100
-        self._no_data_synth_max_age_s = 0.250
-        self._link_connected = False
-        self._stream_t0_mono: Optional[float] = None
-        self._latest_sample: Optional[tuple[float, float, float, float, float, float, float]] = None
-        self._last_real_sample: Optional[tuple[float, float, float, float, float, float, float]] = None
-        self._prev_real_sample: Optional[tuple[float, float, float, float, float, float, float]] = None
-        self._show_raw_values = False
-        self._active_calib_dialog: Optional[_CalibrationDialog] = None
-        self._load_plot_min_half_span = 0.0
-
-        # Filter settings
-        self._default_filter_enabled = False
+        self._filter_enabled = False
         self._default_ema_alpha = 0.35
-        self._filter_enabled = self._default_filter_enabled
-        self._ema_alpha = self._default_ema_alpha  # 0..1
+        self._ema_alpha = self._default_ema_alpha
+        self._ema_state: dict[str, Optional[float]] = {}
+        self._show_raw = False
+        self._t0: Optional[float] = None
+        self._dirty = False
+        self._status: Optional[P.Status] = None
+        self._hello: Optional[P.Hello] = None
+        self._last_status_mono: Optional[float] = None
+        self._cal_window = None
+        cap = int(history)
+        self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "psi", "iadc_raw")}
+        self._flt = {k: Series(cap) for k in self._series}
 
-        # EMA state (continues across samples; reset on clear)
-        self._ema_ch0: Optional[float] = None
-        self._ema_ch1: Optional[float] = None
-        self._ema_iadc: Optional[float] = None
-        self._ema_batt: Optional[float] = None
-        self._ema_load: Optional[float] = None
+        root = QtWidgets.QWidget()
+        root.setObjectName("appRoot")
+        self.setCentralWidget(root)
+        outer = QtWidgets.QVBoxLayout(root)
+        outer.setContentsMargins(16, 16, 16, 12)
+        outer.setSpacing(12)
+        outer.addWidget(self._build_header())
+        outer.addWidget(self._build_strip())
 
-        # Full history buffers (DO NOT time-trim; only capped by history samples)
-        self._xs = deque(maxlen=self._history)
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
+        body.addWidget(self._build_plots(), 1)
+        side = QtWidgets.QScrollArea()
+        side.setWidgetResizable(True)
+        side.setFixedWidth(420)
+        side.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_w = QtWidgets.QWidget()
+        side_l = QtWidgets.QVBoxLayout(side_w)
+        side_l.setContentsMargins(0, 0, 6, 0)
+        side_l.setSpacing(12)
+        side_l.addWidget(self._build_commands())
+        side_l.addWidget(self._build_recording())
+        side_l.addWidget(self._build_launch())
+        side_l.addWidget(self._build_calibration())
+        side_l.addWidget(self._build_config())
+        side_l.addStretch(1)
+        side.setWidget(side_w)
+        body.addWidget(side)
 
-        # Raw series
-        self._raw_ch0 = deque(maxlen=self._history)
-        self._raw_ch1 = deque(maxlen=self._history)
-        self._raw_iadc = deque(maxlen=self._history)
-        self._raw_batt = deque(maxlen=self._history)
-        self._hist_ch0_raw = deque(maxlen=self._history)
-        self._hist_ch1_raw = deque(maxlen=self._history)
-        self._hist_ch0_cal = deque(maxlen=self._history)
-        self._hist_ch1_cal = deque(maxlen=self._history)
-        self._hist_load_raw = deque(maxlen=self._history)
-        self._hist_load_cal = deque(maxlen=self._history)
+        self.footer = label("Starting…", "muted")
+        outer.addWidget(self.footer)
 
-        # Filtered series (EMA)
-        self._flt_ch0 = deque(maxlen=self._history)
-        self._flt_ch1 = deque(maxlen=self._history)
-        self._flt_iadc = deque(maxlen=self._history)
-        self._flt_batt = deque(maxlen=self._history)
-        self._raw_load = deque(maxlen=self._history)
-        self._flt_load = deque(maxlen=self._history)
-
-        # Cached window maxes (computed over currently displayed series)
-        self._max_ch0: Optional[float] = None
-        self._max_ch1: Optional[float] = None
-        self._max_iadc: Optional[float] = None
-        self._max_batt: Optional[float] = None
-        self._min_ch0: Optional[float] = None
-        self._min_ch1: Optional[float] = None
-        self._min_iadc: Optional[float] = None
-        self._min_batt: Optional[float] = None
-
-        # Calibration state
-        self._calib_points_ch0: list[_CalPoint] = []
-        self._calib_points_ch1: list[_CalPoint] = []
-        self._calib_samples_per_point = 200
-        self._calib_pending_channel: Optional[int] = None
-        self._calib_pending_samples: list[float] = []
-        self._calib_pending_callback = None
-        self._calib_pending_progress_cb = None
-        self._raw_ch0_recent = deque(maxlen=40)
-        self._raw_ch1_recent = deque(maxlen=40)
-        self._cal_editor_proc: Optional[subprocess.Popen] = None
-        self._cal_stream_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._cal_stream_addr: Optional[tuple[str, int]] = None
-        self._cal_stream_watchdog = QtCore.QTimer(self)
-        self._cal_stream_watchdog.setInterval(500)
-        self._cal_stream_watchdog.timeout.connect(self._on_cal_editor_watchdog)
         self._calib_file_watcher = QtCore.QFileSystemWatcher(self)
         self._calib_file_watcher.fileChanged.connect(self._on_calibration_file_changed)
 
-        central = QtWidgets.QWidget()
-        self.setCentralWidget(central)
-        layout = QtWidgets.QVBoxLayout(central)
+        self._frame_timer = QtCore.QTimer(self)
+        self._frame_timer.setInterval(33)
+        self._frame_timer.timeout.connect(self._redraw_if_dirty)
+        self._frame_timer.start()
+        self._age_timer = QtCore.QTimer(self)
+        self._age_timer.setInterval(500)
+        self._age_timer.timeout.connect(self._refresh_ages)
+        self._age_timer.start()
 
-        # -------------------------------------------------
-        # Top row: max/current/min values
-        # -------------------------------------------------
-        top = QtWidgets.QHBoxLayout()
-        layout.addLayout(top)
+        if worker is not None:
+            self.connect_worker(worker)
+        self._sync_saving_ui()
+        self._update_controls_enabled()
 
-        self.max_ch0_lbl = QtWidgets.QLabel()
-        self.max_ch1_lbl = QtWidgets.QLabel()
-        self.max_iadc_lbl = QtWidgets.QLabel()
-        self.max_batt_lbl = QtWidgets.QLabel()
-        self.min_ch0_lbl = QtWidgets.QLabel()
-        self.min_ch1_lbl = QtWidgets.QLabel()
-        self.min_iadc_lbl = QtWidgets.QLabel()
-        self.min_batt_lbl = QtWidgets.QLabel()
+    # ------------------------------------------------------------------
+    # Layout
+    # ------------------------------------------------------------------
+    def _build_header(self) -> QtWidgets.QFrame:
+        f = card()
+        lay = QtWidgets.QHBoxLayout(f)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(16)
+        titles = QtWidgets.QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(label("HTFP Test Fire", "title"))
+        self.subtitle = label(f"Load cell + tank pressure DAQ · {self._port_label or 'no port'}", "muted")
+        titles.addWidget(self.subtitle)
+        lay.addLayout(titles)
+        lay.addStretch(1)
 
-        self.cur_ch0_lbl = QtWidgets.QLabel("Cur Weight: —")
-        self.cur_ch1_lbl = QtWidgets.QLabel("Cur Thrust: —")
-        self.cur_iadc_lbl = QtWidgets.QLabel("Cur Tank Pressure: —")
-        self.cur_batt_lbl = QtWidgets.QLabel("Cur BattV: —")
-        self.data_rate_lbl = QtWidgets.QLabel("Rate: —")
+        state_box = QtWidgets.QVBoxLayout()
+        state_box.setSpacing(4)
+        state_box.addWidget(label("BOARD STATE", "metricLabel"))
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        self.state_badge = label("NO DATA", badge="muted")
+        self.state_badge.setMinimumHeight(28)
+        row.addWidget(self.state_badge)
+        self.fire_timer_lbl = label("", "mono")
+        row.addWidget(self.fire_timer_lbl)
+        state_box.addLayout(row)
+        lay.addLayout(state_box)
 
-        cards = [
-            (self.max_ch0_lbl, self.cur_ch0_lbl, self.min_ch0_lbl),
-            (self.max_ch1_lbl, self.cur_ch1_lbl, self.min_ch1_lbl),
-            (self.max_iadc_lbl, self.cur_iadc_lbl, self.min_iadc_lbl),
-            (self.max_batt_lbl, self.cur_batt_lbl, self.min_batt_lbl),
+        out_box = QtWidgets.QVBoxLayout()
+        out_box.setSpacing(4)
+        out_box.addWidget(label("OUTPUTS (READ BACK)", "metricLabel"))
+        pills = QtWidgets.QHBoxLayout()
+        pills.setSpacing(6)
+        self.output_pills: dict[str, QtWidgets.QLabel] = {}
+        for c in "IPTS":
+            p = label(f"{c} · {OUTPUT_NAMES[c]}", badge="muted")
+            p.setToolTip(f"{OUTPUT_NAMES[c]} output pin as read back by the board")
+            self.output_pills[c] = p
+            pills.addWidget(p)
+        out_box.addLayout(pills)
+        lay.addLayout(out_box)
+
+        link_box = QtWidgets.QVBoxLayout()
+        link_box.setSpacing(4)
+        link_box.addWidget(label("LINK", "metricLabel"))
+        self.link_badge = label("DOWN", badge="danger")
+        link_box.addWidget(self.link_badge)
+        lay.addLayout(link_box)
+        return f
+
+    def _build_strip(self) -> QtWidgets.QFrame:
+        f = card()
+        grid = QtWidgets.QGridLayout(f)
+        grid.setContentsMargins(12, 12, 12, 12)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        m = self.metrics = {}
+        spec = [
+            ("rate", "Link rate", "Bytes/s and DATA_BLOCKs/s received"),
+            ("conv", "Samples/s", "AD7193 conversions per second"),
+            ("loss", "Data loss", "Blocks missing from the sequence (and board TX drops)"),
+            ("age", "Last frame", "Time since the last valid frame"),
+            ("sync", "Time sync", "Board UTC offset from the one-way TIME_SYNC"),
+            ("sync_age", "Sync age", "Time since the board last heard a TIME_SYNC"),
+            ("radio_ui", "UI radio", "Local RFD900 check against config/rfd-profile.json"),
+            ("radio_board", "Board radio", "The board's own radio check (STATUS/HELLO)"),
+            ("batt", "Battery", ""),
+            ("mcu_t", "STM32 temp", ""),
+            ("adc_t", "AD7193 temp", ""),
+            ("vdda", "VDDA", "STM32 analog supply from VREFINT"),
+            ("fs", "AD7193 FS", "Filter word: lower is faster and noisier"),
+            ("fw", "Firmware", "From HELLO"),
         ]
-        for max_lbl, cur_lbl, min_lbl in cards:
-            col = QtWidgets.QVBoxLayout()
-            max_lbl.setMinimumWidth(240)
-            cur_lbl.setMinimumWidth(240)
-            min_lbl.setMinimumWidth(240)
-            col.addWidget(max_lbl)
-            col.addWidget(cur_lbl)
-            col.addWidget(min_lbl)
-            top.addLayout(col)
+        cols = 7
+        for i, (key, title, tip) in enumerate(spec):
+            w = Metric(title, tooltip=tip)
+            m[key] = w
+            grid.addWidget(w, i // cols, i % cols)
+        for c in range(cols):
+            grid.setColumnStretch(c, 1)
+        return f
 
-        self.data_rate_lbl.setMinimumWidth(220)
-        top.addWidget(self.data_rate_lbl)
-        top.addStretch(1)
+    def _build_plots(self) -> QtWidgets.QFrame:
+        f = card()
+        lay = QtWidgets.QVBoxLayout(f)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(10)
 
-        # -------------------------------------------------
-        # Controls
-        # -------------------------------------------------
+        readouts = QtWidgets.QHBoxLayout()
+        readouts.setSpacing(8)
+        self.load_cur = Metric("Load (kg)")
+        self.load_max = Metric("Load max")
+        self.load_min = Metric("Load min")
+        self.psi_cur = Metric("Tank pressure (psi)")
+        self.psi_max = Metric("Pressure max")
+        self.psi_min = Metric("Pressure min")
+        for w in (self.load_cur, self.load_max, self.load_min, self.psi_cur, self.psi_max, self.psi_min):
+            readouts.addWidget(w, 1)
+        lay.addLayout(readouts)
+
+        self.plot_widget = pg.GraphicsLayoutWidget()
+        self.plot_widget.setBackground(T.PANEL_BACKGROUND)
+        self.p_load = self.plot_widget.addPlot(row=0, col=0)
+        self.p_psi = self.plot_widget.addPlot(row=1, col=0)
+        self.p_psi.setXLink(self.p_load)
+        T.style_plot(self.p_load, title="1000kg Load Cell: Weight / Thrust", left="kg")
+        T.style_plot(self.p_psi, title="Tank Pressure", left="psi", bottom="time (s)")
+        self.c_load = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_KG1000, width=2))
+        self.c_ch0 = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=1.5))
+        self.c_psi = self.p_psi.plot([], [], pen=pg.mkPen(T.PLOT_IADC, width=2))
+        for c in (self.c_load, self.c_ch0, self.c_psi):
+            c.setDownsampling(auto=True, method="peak")
+            c.setClipToView(True)
+        self.p_load.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
+        lay.addWidget(self.plot_widget, 1)
+
         controls = QtWidgets.QHBoxLayout()
-        layout.addLayout(controls)
-
-        self.pause_btn = QtWidgets.QPushButton("Pause")
-        self.pause_btn.setCheckable(True)
+        controls.setSpacing(8)
+        self.pause_btn = button("Pause", checkable=True)
         self.pause_btn.toggled.connect(self._on_pause_toggled)
-        controls.addWidget(self.pause_btn)
-
-        self.clear_btn = QtWidgets.QPushButton("Clear")
+        self.clear_btn = button("Clear")
         self.clear_btn.clicked.connect(self._clear)
+        controls.addWidget(self.pause_btn)
         controls.addWidget(self.clear_btn)
-
-        controls.addSpacing(20)
-
-        # Window size slider (affects view only)
-        controls.addWidget(QtWidgets.QLabel("Window (s):"))
+        controls.addSpacing(8)
+        controls.addWidget(label("Window", "muted"))
         self.window_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.window_slider.setRange(5, 600)
         self.window_slider.setValue(int(self._window_seconds))
-        self.window_slider.setFixedWidth(200)
+        self.window_slider.setFixedWidth(160)
         self.window_slider.valueChanged.connect(self._on_window_changed)
         controls.addWidget(self.window_slider)
-
-        self.window_value_lbl = QtWidgets.QLabel(f"{int(self._window_seconds)} s")
-        self.window_value_lbl.setMinimumWidth(50)
+        self.window_value_lbl = label(f"{int(self._window_seconds)} s", "mono")
+        self.window_value_lbl.setMinimumWidth(44)
         controls.addWidget(self.window_value_lbl)
-
-        controls.addSpacing(20)
-
-        # Filter enable checkbox
-        self.filter_chk = QtWidgets.QCheckBox("Filter enabled")
-        self.filter_chk.setChecked(self._filter_enabled)
+        controls.addSpacing(8)
+        self.filter_chk = QtWidgets.QCheckBox("EMA filter")
         self.filter_chk.toggled.connect(self._on_filter_toggled)
         controls.addWidget(self.filter_chk)
-
-        # Filter slider
-        controls.addWidget(QtWidgets.QLabel("EMA α:"))
         self.filter_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.filter_slider.setRange(0, 100)
+        self.filter_slider.setRange(1, 100)
         self.filter_slider.setValue(int(self._ema_alpha * 100))
-        self.filter_slider.setFixedWidth(160)
+        self.filter_slider.setFixedWidth(110)
         self.filter_slider.valueChanged.connect(self._on_filter_changed)
         controls.addWidget(self.filter_slider)
-
-        self.filter_value_lbl = QtWidgets.QLabel(f"{self._ema_alpha:.2f}")
-        self.filter_value_lbl.setMinimumWidth(40)
+        self.filter_value_lbl = label(f"α {self._ema_alpha:.2f}", "mono")
         controls.addWidget(self.filter_value_lbl)
-
-        self.reset_window_btn = QtWidgets.QPushButton("Reset window")
-        self.reset_window_btn.clicked.connect(self._on_reset_window_control)
-        controls.addWidget(self.reset_window_btn)
-
-        self.reset_filter_btn = QtWidgets.QPushButton("Reset filter")
-        self.reset_filter_btn.clicked.connect(self._on_reset_filter_control)
-        controls.addWidget(self.reset_filter_btn)
-
-        self.raw_values_btn = QtWidgets.QPushButton("Show raw")
-        self.raw_values_btn.setCheckable(True)
+        controls.addStretch(1)
+        self.reset_view_btn = button("Reset view")
+        self.reset_view_btn.clicked.connect(self._on_reset_view)
+        controls.addWidget(self.reset_view_btn)
+        self.raw_values_btn = button("Show raw", checkable=True)
         self.raw_values_btn.toggled.connect(self._on_raw_values_toggled)
         controls.addWidget(self.raw_values_btn)
+        lay.addLayout(controls)
+        return f
 
-        controls.addStretch(1)
+    def _section(self, title: str, badge: Optional[QtWidgets.QLabel] = None) -> tuple[QtWidgets.QFrame, QtWidgets.QVBoxLayout]:
+        f = card()
+        lay = QtWidgets.QVBoxLayout(f)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        head = QtWidgets.QHBoxLayout()
+        head.addWidget(label(title, "heading"))
+        head.addStretch(1)
+        if badge is not None:
+            head.addWidget(badge)
+        lay.addLayout(head)
+        return f, lay
 
-        # -------------------------------------------------
-        # Command row
-        # -------------------------------------------------
-        cmd_row = QtWidgets.QHBoxLayout()
-        layout.addLayout(cmd_row)
+    def _build_commands(self) -> QtWidgets.QFrame:
+        self.cmd_pending_badge = label("", badge="muted")
+        self.cmd_pending_badge.hide()
+        f, lay = self._section("Commands", self.cmd_pending_badge)
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        self.cmd_buttons: dict[str, tuple[QtWidgets.QPushButton, QtWidgets.QPushButton]] = {}
+        for r, c in enumerate("IPTS"):
+            name = label(f"{OUTPUT_NAMES[c]} ({c})", "secondary")
+            on = button("ON", "warning" if c == "I" else "success")
+            off = button("OFF", "error" if c == "I" else None)
+            on.clicked.connect(lambda _=False, cc=c: self._do_send_command(cc, True))
+            off.clicked.connect(lambda _=False, cc=c: self._do_send_command(cc, False))
+            grid.addWidget(name, r, 0)
+            grid.addWidget(on, r, 1)
+            grid.addWidget(off, r, 2)
+            self.cmd_buttons[c] = (on, off)
+        grid.setColumnStretch(0, 1)
+        lay.addLayout(grid)
+        self.cmd_status_lbl = label("ACK: —", notice="info")
+        lay.addWidget(self.cmd_status_lbl)
+        return f
 
-        cmd_row.addWidget(QtWidgets.QLabel("Commands:"))
+    def _build_config(self) -> QtWidgets.QFrame:
+        f, lay = self._section("AD7193 rate")
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(label("FS", "secondary"))
+        self.fs_spin = QtWidgets.QSpinBox()
+        self.fs_spin.setRange(1, 1023)
+        self.fs_spin.setValue(2)
+        self.fs_spin.setFixedWidth(110)
+        self.fs_spin.setToolTip("AD7193 filter word, 1..1023 (default 2 ≈ 600 conversions/s). Lower is faster and noisier.")
+        row.addWidget(self.fs_spin)
+        self.fs_apply_btn = button("Apply", "info")
+        self.fs_apply_btn.clicked.connect(self._on_apply_fs)
+        row.addWidget(self.fs_apply_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.fs_hint = label("Only while the board is Idle.", "muted")
+        lay.addWidget(self.fs_hint)
+        return f
 
-        def add_cmd_buttons(label: str, cmd_char: str):
-            box = QtWidgets.QGroupBox(label)
-            box_l = QtWidgets.QHBoxLayout(box)
-            on_btn = QtWidgets.QPushButton("ON")
-            off_btn = QtWidgets.QPushButton("OFF")
-            on_btn.clicked.connect(lambda: self._do_send_command(cmd_char, True))
-            off_btn.clicked.connect(lambda: self._do_send_command(cmd_char, False))
-            box_l.addWidget(on_btn)
-            box_l.addWidget(off_btn)
-            cmd_row.addWidget(box)
-
-        add_cmd_buttons("Igniter (I)", "I")
-        add_cmd_buttons("Pilot (P)", "P")
-        add_cmd_buttons("Tanks (T)", "T")
-        add_cmd_buttons("Spare (S)", "S")
-
-        cmd_row.addStretch(1)
-
-        self.cmd_status_lbl = QtWidgets.QLabel("ACK: —")
-        self.cmd_status_lbl.setMinimumWidth(260)
-        cmd_row.addWidget(self.cmd_status_lbl)
-
-        # -------------------------------------------------
-        # Saving / Logging row
-        # -------------------------------------------------
-        save_row = QtWidgets.QHBoxLayout()
-        layout.addLayout(save_row)
-
-        save_row.addWidget(QtWidgets.QLabel("CSV file:"))
+    def _build_recording(self) -> QtWidgets.QFrame:
+        self.save_indicator_lbl = label("OFF", badge="muted")
+        f, lay = self._section("Session recording", self.save_indicator_lbl)
         self.filename_edit = QtWidgets.QLineEdit()
         self.filename_edit.setPlaceholderText("Data/HTF_Data.csv")
-        self.filename_edit.setFixedWidth(320)
-        save_row.addWidget(self.filename_edit)
-
-        # Start saving (visible only when not saving)
-        self.start_save_btn = QtWidgets.QPushButton("Start saving")
+        lay.addWidget(self.filename_edit)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        self.start_save_btn = button("Start saving", "success")
         self.start_save_btn.clicked.connect(self._on_start_saving)
-        save_row.addWidget(self.start_save_btn)
-
-        # Pause saving (replaces start button when saving is active)
-        self.pause_save_btn = QtWidgets.QPushButton("Pause saving")
-        self.pause_save_btn.setCheckable(True)
+        self.pause_save_btn = button("Pause saving", checkable=True)
         self.pause_save_btn.toggled.connect(self._on_pause_saving_toggled)
-        self.pause_save_btn.setVisible(False)  # only when saving active
-        save_row.addWidget(self.pause_save_btn)
-
-        # Stop saving (visible only when saving active)
-        self.stop_save_btn = QtWidgets.QPushButton("Stop saving")
+        self.stop_save_btn = button("Stop saving", "error")
         self.stop_save_btn.clicked.connect(self._on_stop_saving)
-        self.stop_save_btn.setVisible(False)  # only when saving active
-        save_row.addWidget(self.stop_save_btn)
-
-        save_row.addSpacing(20)
-
-        # This button will change text depending on paused/running
-        self.save_last10_btn = QtWidgets.QPushButton("Save last 10s")
+        for b in (self.start_save_btn, self.pause_save_btn, self.stop_save_btn):
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.save_last10_btn = button("Save last 10s")
         self.save_last10_btn.clicked.connect(self._on_save_last_10s)
-        self.save_last10_btn.setEnabled(False)  # enabled when saving is paused
-        save_row.addWidget(self.save_last10_btn)
+        lay.addWidget(self.save_last10_btn)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(8)
+        self.rec_metrics = {k: Metric(t, tooltip=tip) for k, t, tip in (
+            ("rows", "Rows", "Rows written to the CSV"), ("bytes", "Bytes", "Bytes written to the CSV"),
+            ("last", "Last write", "Time since the CSV was last appended"),
+            ("errors", "Errors", "Write errors (hover for the last one)"))}
+        for i, w in enumerate(self.rec_metrics.values()):
+            grid.addWidget(w, 0, i)
+        lay.addLayout(grid)
+        self.save_status_lbl = label("Saving: OFF", "muted")
+        self.save_status_lbl.setWordWrap(True)
+        lay.addWidget(self.save_status_lbl)
+        return f
 
-        save_row.addStretch(1)
+    def _build_launch(self) -> QtWidgets.QFrame:
+        self.launch_badge = label("ARMED", badge="muted")
+        f, lay = self._section("Launch file", self.launch_badge)
+        self.launch_lbl = label("Launch file armed", "secondary")
+        self.launch_lbl.setWordWrap(True)
+        lay.addWidget(self.launch_lbl)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(8)
+        self.launch_metrics = {k: Metric(t) for k, t in (("rows", "Rows"), ("pre", "Pre-roll ring"))}
+        grid.addWidget(self.launch_metrics["rows"], 0, 0)
+        grid.addWidget(self.launch_metrics["pre"], 0, 1)
+        lay.addLayout(grid)
+        lay.addWidget(label("Opens on igniter ACK or leaving Idle; 15 s pre-roll, closes 20 s after Idle.", "muted"))
+        lay.itemAt(lay.count() - 1).widget().setWordWrap(True)
+        return f
 
-        self.save_status_lbl = QtWidgets.QLabel("Saving: OFF")
-        self.save_status_lbl.setMinimumWidth(260)
-        save_row.addWidget(self.save_status_lbl)
-        self.save_indicator_lbl = QtWidgets.QLabel("REC: OFF")
-        self.save_indicator_lbl.setMinimumWidth(90)
-        self.save_indicator_lbl.setStyleSheet("color: #8b0000; font-weight: 700;")
-        save_row.addWidget(self.save_indicator_lbl)
-
-        # -------------------------------------------------
-        # Calibration row
-        # -------------------------------------------------
-        calib_row = QtWidgets.QHBoxLayout()
-        layout.addLayout(calib_row)
-
-        calib_row.addWidget(QtWidgets.QLabel("Calibration:"))
-
+    def _build_calibration(self) -> QtWidgets.QFrame:
+        self.calib_badge = label("—", badge="muted")
+        f, lay = self._section("Calibration", self.calib_badge)
         self.calib_filename_edit = QtWidgets.QLineEdit()
-        self.calib_filename_edit.setFixedWidth(320)
         self.calib_filename_edit.setPlaceholderText("loadcell_calibration.json")
         self.calib_filename_edit.editingFinished.connect(self._on_calibration_filename_edited)
-        calib_row.addWidget(self.calib_filename_edit)
+        lay.addWidget(self.calib_filename_edit)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(8)
+        self.open_cal_btn = button("Open calibration", "accent")
+        self.open_cal_btn.clicked.connect(self.open_calibration_window)
+        self.reload_cal_btn = button("Reload")
+        self.reload_cal_btn.clicked.connect(self._reload_calibration_from_file)
+        row.addWidget(self.open_cal_btn, 1)
+        row.addWidget(self.reload_cal_btn)
+        lay.addLayout(row)
+        self.calib_status_lbl = label("Calib: —", "muted")
+        self.calib_status_lbl.setWordWrap(True)
+        lay.addWidget(self.calib_status_lbl)
+        return f
 
-        self.calib_ch0_btn = QtWidgets.QPushButton("Open Cal GUI")
-        self.calib_ch0_btn.clicked.connect(self._open_external_calibration_gui)
-        calib_row.addWidget(self.calib_ch0_btn)
+    # ------------------------------------------------------------------
+    # Worker wiring
+    # ------------------------------------------------------------------
+    def connect_worker(self, w) -> None:
+        q = QtCore.Qt.ConnectionType.QueuedConnection
+        w.samples.connect(self.on_samples, q)
+        w.link_stats.connect(self.on_link_stats, q)
+        w.board_status.connect(self.on_board_status, q)
+        w.hello.connect(self.on_hello, q)
+        w.ack.connect(self.on_ack, q)
+        w.radio_check.connect(self.on_radio_check, q)
+        w.recording.connect(self.on_recording, q)
+        w.status.connect(self.on_worker_status, q)
+        w.link_state.connect(self.set_link_connected, q)
+        w.calibration_status.connect(self.on_calibration_reload_status, q)
+        self.start_saving.connect(w.start_logging)
+        self.stop_saving.connect(w.stop_logging)
+        self.pause_saving.connect(w.set_logging_paused)
+        self.save_last_10s.connect(w.save_last_10s)
+        self.calibration_saved.connect(w.reload_calibration)
+        self.calibration_path_changed.connect(w.set_calibration_path)
+        self.ui_state_changed.connect(w.update_ui_state)
 
-        self.calib_ch1_btn = QtWidgets.QPushButton("Reload config")
-        self.calib_ch1_btn.clicked.connect(self._reload_calibration_from_file)
-        calib_row.addWidget(self.calib_ch1_btn)
-
-        calib_row.addStretch(1)
-
-        self.calib_status_lbl = QtWidgets.QLabel("Calib: —")
-        self.calib_status_lbl.setMinimumWidth(260)
-        calib_row.addWidget(self.calib_status_lbl)
-
-        # -------------------------------------------------
-        # Plots
-        # -------------------------------------------------
-        pg.setConfigOptions(antialias=True)
-        self.plot_widget = pg.GraphicsLayoutWidget()
-        layout.addWidget(self.plot_widget, stretch=1)
-
-        self.p_load = self.plot_widget.addPlot(row=0, col=0, title="1000kg Load Cell: Weight / Thrust")
-        self.p2 = self.plot_widget.addPlot(row=1, col=0, title="Tank Pressure")
-        self.p3 = self.plot_widget.addPlot(row=2, col=0, title="Battery Voltage")
-
-        for p in (self.p_load, self.p2, self.p3):
-            p.showGrid(x=True, y=True)
-            p.setLabel("bottom", "Time (s)")
-
-        self.c0 = self.p_load.plot([], [], pen=pg.mkPen((255, 215, 0), width=2))
-        self.c1 = self.p_load.plot([], [], pen=None)
-        self.c1.setVisible(False)
-        self.c2 = self.p2.plot([], [])
-        self.c3 = self.p3.plot([], [])
-        for c in (self.c0, self.c1, self.c2, self.c3):
-            c.setDownsampling(auto=True, method="peak")
-            c.setClipToView(True)
-
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-        self._frame_timer = QtCore.QTimer(self)
-        self._frame_timer.setInterval(4)  # ~250 Hz
-        self._frame_timer.timeout.connect(self._consume_latest_sample)
-        self._frame_timer.start()
-
-    # -------------------------------------------------
-    # Public helper (main.py convenience)
-    # -------------------------------------------------
+    # ------------------------------------------------------------------
+    # Public helpers
+    # ------------------------------------------------------------------
     def set_filename(self, filename: str) -> None:
         self.filename_edit.setText(filename)
 
@@ -644,20 +523,365 @@ class MainWindow(QtWidgets.QMainWindow):
         name = self.filename_edit.text().strip()
         return name if name else "Data/HTF_Data.csv"
 
-    def _next_non_overwriting_filename(self, filename: str) -> str:
+    def _get_calibration_filename(self) -> str:
+        name = self.calib_filename_edit.text().strip()
+        return name if name else str(Path(__file__).with_name("loadcell_calibration.json"))
+
+    @staticmethod
+    def _next_non_overwriting_filename(filename: str) -> str:
         path = Path(filename).expanduser()
         if not path.exists():
             return str(path)
-        suffix = path.suffix
-        stem = path.stem or "data"
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        candidate = path.with_name(f"{stem}_{ts}{suffix}")
+        candidate = path.with_name(f"{path.stem or 'data'}_{ts}{path.suffix}")
         idx = 2
         while candidate.exists():
-            candidate = path.with_name(f"{stem}_{ts}_{idx}{suffix}")
+            candidate = path.with_name(f"{path.stem or 'data'}_{ts}_{idx}{path.suffix}")
             idx += 1
         return str(candidate)
 
+    # ------------------------------------------------------------------
+    # Worker -> GUI
+    # ------------------------------------------------------------------
+    @QtCore.pyqtSlot(object)
+    def on_samples(self, b: dict) -> None:
+        if self._cal_window is not None:
+            self._cal_window.on_samples(b)
+        if self._paused or not b["t"]:
+            return
+        t = np.asarray(b["t"], dtype=float)
+        if self._t0 is None:
+            self._t0 = float(t[0])
+        x = t - self._t0
+        ch = np.asarray(b["channel"])
+        m1 = ch == 1
+        m0 = ch == 0
+        self._append("load", x[m1], np.asarray(b["load_kg"], dtype=float)[m1])
+        self._append("load_raw", x[m1], np.asarray(b["volts"], dtype=float)[m1])
+        self._append("ch0", x[m0], np.asarray(b["ch0_kg"], dtype=float)[m0])
+        self._append("psi", x, np.asarray(b["psi"], dtype=float))
+        self._append("iadc_raw", x, np.asarray(b["iadc"], dtype=float))
+        self._dirty = True
+
+    def _append(self, key: str, x: np.ndarray, y: np.ndarray) -> None:
+        if not len(x):
+            return
+        self._series[key].extend(x, y)
+        fy, self._ema_state[key] = ema(y, self._ema_alpha, self._ema_state.get(key))
+        self._flt[key].extend(x, fy)
+
+    @QtCore.pyqtSlot(object)
+    def on_link_stats(self, s: dict) -> None:
+        m = self.metrics
+        m["rate"].set(f"{_fmt_bytes(s['bytes_per_s'])}/s · {s['blocks_per_s']:.0f} blk/s")
+        m["conv"].set(f"{s['conv_per_s']:.0f} /s")
+        loss = s["loss_pct"]
+        extra = f" · drop {s['dropped_flags']}" if s["dropped_flags"] else ""
+        m["loss"].set(f"{loss:.2f} % ({s['blocks_lost']}){extra}", "ok" if loss == 0 and not s["dropped_flags"] else
+                      ("warn" if loss < 1 else "danger"))
+        age = s["frame_age_s"]
+        self._last_frame_age = age
+        m["age"].set(_fmt_age(age), "ok" if age is not None and age < 1 else ("warn" if age is not None and age < 5 else "danger"))
+        sync = s["sync"]
+        if sync["synced"]:
+            m["sync"].set("synced", "ok")
+            m["sync"].setToolTip(f"offset {sync['offset_us']} µs (utc = board_us + offset)")
+        else:
+            m["sync"].set("unsynced", "warn")
+        m["sync_age"].set("—" if sync["age_ms"] is None else _fmt_age(sync["age_ms"] / 1000.0),
+                          "ok" if sync["age_ms"] is not None and sync["age_ms"] < 3000 else "warn")
+        if self._link_connected:
+            if age is None or age > 5:
+                self._set_badge(self.link_badge, "NO DATA", "danger")
+            elif age > 1.5:
+                self._set_badge(self.link_badge, "STALE", "warn")
+            else:
+                self._set_badge(self.link_badge, "LIVE", "ok")
+        self.cmd_pending_badge.setVisible(bool(s.get("ack_pending")))
+        if s.get("ack_pending"):
+            self._set_badge(self.cmd_pending_badge, "WAITING FOR ACK", "info")
+
+    @QtCore.pyqtSlot(object)
+    def on_board_status(self, st: P.Status) -> None:
+        prev_state = self._status.state if self._status else None
+        self._status = st
+        self._last_status_mono = time.monotonic()
+        self._set_badge(self.state_badge, st.state_name.upper(), STATE_TONES.get(st.state, "muted"))
+        self.fire_timer_lbl.setText(f"T+{st.fire_ms / 1000:.1f} s" if st.fire_ms else "")
+        for c, pill in self.output_pills.items():
+            self._set_badge(pill, f"{c} · {OUTPUT_NAMES[c]}", "on" if st.output_on(c) else "muted")
+        m = self.metrics
+        m["batt"].set(f"{st.battery_v:.2f} V", "ok" if st.battery_v >= 11.0 else "warn")
+        m["mcu_t"].set(_f(st.mcu_temp_c, ".1f", "°C"))
+        m["adc_t"].set(_f(st.adc_temp_c, ".1f", "°C"))
+        m["vdda"].set(f"{st.vdda_v:.3f} V")
+        m["fs"].set(f"{st.ad_fs}" + (f" · {st.ad_errors} err" if st.ad_errors else ""),
+                    "warn" if st.ad_errors else None)
+        self._set_board_radio(st.radio_result)
+        if prev_state != st.state:
+            self._update_controls_enabled()
+
+    @QtCore.pyqtSlot(object)
+    def on_hello(self, h: P.Hello) -> None:
+        self._hello = h
+        self.metrics["fw"].set(f"v{h.fw_major}.{h.fw_minor} · p{h.version}")
+        self.metrics["fw"].setToolTip(f"protocol {h.version}, radio profile {h.profile!r}, {h.baud} baud")
+        self._set_board_radio(h.radio_result)
+
+    def _set_board_radio(self, code: int) -> None:
+        key = BOARD_RADIO_KEYS.get(code, "pending")
+        self.metrics["radio_board"].set(P.RADIO_RESULTS.get(code, str(code)), RADIO_TONES.get(key, "muted"))
+
+    @QtCore.pyqtSlot(object)
+    def on_radio_check(self, r: dict) -> None:
+        self.metrics["radio_ui"].set(r.get("label", "?"), RADIO_TONES.get(r.get("result"), "muted"))
+        self.metrics["radio_ui"].setToolTip(r.get("summary", "") or "")
+
+    @QtCore.pyqtSlot(object)
+    def on_ack(self, a: dict) -> None:
+        cmd = a.get("cmd", "?")
+        if a.get("timeout"):
+            what = "not sent (link down)" if a.get("not_sent") else "ACK timeout"
+            req = a.get("requested_on")
+            self.cmd_status_lbl.setText(f"{what}: {cmd} {'ON' if req else 'OFF'}")
+            set_prop(self.cmd_status_lbl, "notice", "danger")
+            return
+        on = "ON" if a.get("pin_on") else "OFF"
+        state = P.STATE_NAMES.get(a.get("state"), str(a.get("state")))
+        if not a.get("solicited"):
+            self.cmd_status_lbl.setText(f"Sequence: {OUTPUT_NAMES.get(cmd, cmd)} {on} · {state}")
+            set_prop(self.cmd_status_lbl, "notice", "info")
+        else:
+            result = {0: "done", 1: "unknown command", 2: "bad value"}.get(a.get("result"), str(a.get("result")))
+            late = " (late)" if a.get("late") else ""
+            self.cmd_status_lbl.setText(f"ACK{late}: {cmd} {on} · {result} · {state}")
+            set_prop(self.cmd_status_lbl, "notice", "ok" if a.get("result") == 0 else "warn")
+        if self._status is not None and cmd in self.output_pills:
+            self._set_badge(self.output_pills[cmd], f"{cmd} · {OUTPUT_NAMES[cmd]}", "on" if a.get("pin_on") else "muted")
+
+    @QtCore.pyqtSlot(object)
+    def on_recording(self, r: dict) -> None:
+        s = r["session"]
+        rm = self.rec_metrics
+        rm["rows"].set(f"{s['rows']:,}")
+        rm["bytes"].set(_fmt_bytes(s["bytes"]))
+        rm["last"].set(_fmt_age(s["last_write_age_s"]),
+                       "warn" if s["state"] == "Writing" and (s["last_write_age_s"] or 0) > 2 else None)
+        rm["errors"].set(str(s["errors"]), "danger" if s["errors"] else None)
+        if s["errors"]:
+            rm["errors"].setToolTip(s.get("last_error", ""))
+        tone = {"Writing": "ok", "Paused": "warn", "Off": "muted"}[s["state"]]
+        self._set_badge(self.save_indicator_lbl, s["state"].upper(), tone)
+        if s["path"]:
+            self.save_status_lbl.setText(f"{s['state']} → {Path(s['path']).name}")
+        l = r["launch"]
+        phase_badge = {"armed": ("ARMED", "muted"), "open": ("OPEN", "danger"), "draining": ("DRAINING", "warn"),
+                       "closed": ("CLOSED", "info")}[l["phase"]]
+        self._set_badge(self.launch_badge, *phase_badge)
+        self.launch_lbl.setText(l["label"] + (f"\n{Path(l['path']).name}" if l["phase"] in ("open", "draining") and l["path"] else ""))
+        self.launch_metrics["rows"].set(f"{l['rows']:,}" if l["phase"] in ("open", "draining", "closed") or l["last_closed"] else "—")
+        self.launch_metrics["pre"].set(f"{l['pre_roll_rows']:,} rows")
+
+    @QtCore.pyqtSlot(str)
+    def on_worker_status(self, s: str) -> None:
+        if s.startswith("Saving: ON") or s.startswith("Saving:"):
+            self.save_status_lbl.setText(s)
+        self.footer.setText(f"{time.strftime('%H:%M:%S')}  {s}")
+
+    @QtCore.pyqtSlot(bool)
+    def set_link_connected(self, connected: bool) -> None:
+        self._link_connected = bool(connected)
+        if not connected:
+            self._set_badge(self.link_badge, "DOWN", "danger")
+        self._update_controls_enabled()
+        self._emit_ui_state()
+
+    @QtCore.pyqtSlot(bool, str)
+    def on_calibration_reload_status(self, loaded: bool, path: str = "") -> None:
+        if loaded:
+            self.calib_status_lbl.setText(f"Loaded {Path(path).name}" if path else "Calibration loaded")
+            self._set_badge(self.calib_badge, "LOADED", "ok")
+        else:
+            self.calib_status_lbl.setText("Not loaded: calibrated values hidden (raw still recorded)")
+            self._set_badge(self.calib_badge, "NONE", "warn")
+
+    # ------------------------------------------------------------------
+    # Drawing
+    # ------------------------------------------------------------------
+    def _src(self, key: str) -> Series:
+        return (self._flt if self._filter_enabled else self._series)[key]
+
+    def _redraw_if_dirty(self) -> None:
+        if self._dirty and not self._paused:
+            self._dirty = False
+            self._redraw()
+
+    def _redraw(self) -> None:
+        w = self._window_seconds
+        lk, pk = ("load_raw", "iadc_raw") if self._show_raw else ("load", "psi")
+        lx, ly = self._src(lk).window(w)
+        px, py = self._src(pk).window(w)
+        cx, cy = self._src("ch0").window(w)
+        self.c_load.setData(lx, ly, connect="finite")
+        self.c_psi.setData(px, py, connect="finite")
+        show_ch0 = not self._show_raw and len(cy) and np.isfinite(cy).any()
+        self.c_ch0.setData(cx if show_ch0 else [], cy if show_ch0 else [], connect="finite")
+        finite = ly[np.isfinite(ly)] if len(ly) else ly
+        if len(finite):
+            peak = float(np.max(np.abs(finite)))
+            span = max(peak, 1e-6 if self._show_raw else 0.1)
+            self.p_load.setYRange(-span, span, padding=0.05)
+        xs = [a[-1] for a in (lx, px) if len(a)]
+        if xs:
+            xmax = max(xs)
+            self.p_load.setXRange(xmax - w, xmax, padding=0)
+        self._update_readouts(ly, py)
+
+    def _update_readouts(self, ly: np.ndarray, py: np.ndarray) -> None:
+        unit_l, unit_p = ("V", "raw") if self._show_raw else ("kg", "psi")
+        fmt_l = ".7f" if self._show_raw else ".2f"
+        fmt_p = ".0f" if self._show_raw else ".1f"
+
+        def stats(y):
+            y = y[np.isfinite(y)] if len(y) else y
+            if not len(y):
+                return None, None, None
+            return float(y[-1]), float(y.max()), float(y.min())
+        cur, hi, lo = stats(ly)
+        self.load_cur.title.setText(f"LOAD ({unit_l.upper()})")
+        self.load_cur.set(_f(cur, fmt_l), "accent" if cur is not None else "muted")
+        self.load_max.set(_f(hi, fmt_l))
+        self.load_min.set(_f(lo, fmt_l))
+        cur, hi, lo = stats(py)
+        self.psi_cur.title.setText(f"TANK PRESSURE ({unit_p.upper()})")
+        self.psi_cur.set(_f(cur, fmt_p), "accent" if cur is not None else "muted")
+        self.psi_max.set(_f(hi, fmt_p))
+        self.psi_min.set(_f(lo, fmt_p))
+
+    def _refresh_ages(self) -> None:
+        if self._status is not None and self._last_status_mono is not None:
+            if time.monotonic() - self._last_status_mono > 3.0:
+                self._set_badge(self.state_badge, f"{self._status.state_name.upper()} (STALE)", "warn")
+
+    # ------------------------------------------------------------------
+    # View controls
+    # ------------------------------------------------------------------
+    def _on_pause_toggled(self, checked: bool) -> None:
+        self._paused = checked
+        self.pause_btn.setText("Resume" if checked else "Pause")
+        self._emit_ui_state()
+
+    def _on_window_changed(self, value: int) -> None:
+        self._window_seconds = float(value)
+        self.window_value_lbl.setText(f"{value} s")
+        self._redraw()
+
+    def _on_filter_toggled(self, checked: bool) -> None:
+        self._filter_enabled = bool(checked)
+        self._redraw()
+
+    def _on_filter_changed(self, value: int) -> None:
+        self._ema_alpha = max(0.01, value / 100.0)
+        self.filter_value_lbl.setText(f"α {self._ema_alpha:.2f}")
+        self._ema_state.clear()
+        for s in self._flt.values():
+            s.clear()
+
+    def _on_reset_view(self) -> None:
+        self.window_slider.setValue(int(self._default_window_seconds))
+        self.filter_chk.setChecked(False)
+        self.filter_slider.setValue(int(self._default_ema_alpha * 100))
+        self._redraw()
+
+    def _on_raw_values_toggled(self, checked: bool) -> None:
+        self._show_raw = bool(checked)
+        self.raw_values_btn.setText("Show calibrated" if checked else "Show raw")
+        T.style_plot(self.p_load, title="1000kg Load Cell: raw ch1" if checked else "1000kg Load Cell: Weight / Thrust",
+                     left="V" if checked else "kg")
+        T.style_plot(self.p_psi, title="Tank Pressure: raw" if checked else "Tank Pressure",
+                     left="counts" if checked else "psi", bottom="time (s)")
+        self._redraw()
+        self._emit_ui_state()
+
+    def _clear(self) -> None:
+        for d in (self._series, self._flt):
+            for s in d.values():
+                s.clear()
+        self._ema_state.clear()
+        self._t0 = None
+        self._redraw()
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+    def _update_controls_enabled(self) -> None:
+        live = self._link_connected
+        for on, off in self.cmd_buttons.values():
+            on.setEnabled(live)
+            off.setEnabled(live)
+        idle = self._status is not None and self._status.state == 0
+        self.fs_apply_btn.setEnabled(live and idle)
+        self.fs_spin.setEnabled(live and idle)
+        self.fs_hint.setText("Board is Idle: the new FS applies immediately." if live and idle else
+                             "Only while the board is Idle.")
+
+    def _confirm(self, title: str, text: str) -> bool:
+        resp = QtWidgets.QMessageBox.question(self, title, text,
+                                              QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                                              QtWidgets.QMessageBox.StandardButton.No)
+        return resp == QtWidgets.QMessageBox.StandardButton.Yes
+
+    def _prompt_igniter_password(self) -> bool:
+        pw, ok = QtWidgets.QInputDialog.getText(self, "Igniter arming", "Enter igniter password:",
+                                                QtWidgets.QLineEdit.EchoMode.Password)
+        if not ok:
+            self.cmd_status_lbl.setText("Igniter: cancelled")
+            return False
+        if not self._verify_igniter_password(pw.strip()):
+            self.cmd_status_lbl.setText("Igniter: wrong password")
+            set_prop(self.cmd_status_lbl, "notice", "danger")
+            return False
+        return True
+
+    def _verify_igniter_password(self, password: str) -> bool:
+        if not IGNITER_AUTH_FILE.exists():
+            self.cmd_status_lbl.setText("Igniter: auth file missing")
+            return False
+        try:
+            data = json.loads(IGNITER_AUTH_FILE.read_text())
+            salt_hex, hash_hex = data.get("salt_hex", ""), data.get("hash_hex", "")
+            if not salt_hex or not hash_hex:
+                return False
+            candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex),
+                                            int(data.get("iterations", 120000)))
+            return hmac.compare_digest(candidate, bytes.fromhex(hash_hex))
+        except Exception:
+            return False
+
+    def _do_send_command(self, cmd: str, on: bool) -> None:
+        if self._send_command is None:
+            self.cmd_status_lbl.setText("ACK: no radio hooked up")
+            return
+        if cmd.upper() == "I" and on:
+            if not self._prompt_igniter_password():
+                return
+            if not self._confirm("IGNITER ON", "You are about to turn the IGNITER ON.\n\nAre you absolutely sure?"):
+                self.cmd_status_lbl.setText("Igniter: aborted")
+                return
+            # Keep telemetry capture running for ignition sequence starts.
+            self._ensure_saving_active_for_ignition()
+        self._send_command(cmd, on)
+        self.cmd_status_lbl.setText(f"Sent: {cmd} {'ON' if on else 'OFF'} (waiting…)")
+        set_prop(self.cmd_status_lbl, "notice", "info")
+
+    def _on_apply_fs(self) -> None:
+        fs = int(self.fs_spin.value())
+        if self.worker is not None:
+            self.worker.send_config(fs)
+
+    # ------------------------------------------------------------------
+    # Session recording
+    # ------------------------------------------------------------------
     def _ensure_saving_active_for_ignition(self) -> None:
         if self._saving_active:
             if self._saving_paused:
@@ -668,7 +892,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.pause_saving.emit(False)
                 self._sync_saving_ui()
             return
-
         requested = self._get_filename()
         chosen = self._next_non_overwriting_filename(requested)
         if chosen != requested:
@@ -679,116 +902,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pause_saving.emit(False)
         self._sync_saving_ui()
 
-    def _get_calibration_filename(self) -> str:
-        name = self.calib_filename_edit.text().strip()
-        return name if name else "loadcell_calibration.json"
-
-    def _refresh_calibration_watch(self) -> None:
-        try:
-            watched = list(self._calib_file_watcher.files())
-            if watched:
-                self._calib_file_watcher.removePaths(watched)
-        except Exception:
-            pass
-        try:
-            path = Path(self._get_calibration_filename()).expanduser().resolve()
-            if path.exists():
-                self._calib_file_watcher.addPath(str(path))
-        except Exception:
-            pass
-
-    def _on_calibration_filename_edited(self) -> None:
-        self._refresh_calibration_watch()
-        self.calibration_saved.emit()
-        self.calib_status_lbl.setText("Calib: config path updated, reload requested")
-
-    def _on_calibration_file_changed(self, _path: str) -> None:
-        self.calibration_saved.emit()
-        self.calib_status_lbl.setText("Calib: auto reload requested (config changed)")
-        QtCore.QTimer.singleShot(150, self._refresh_calibration_watch)
-
-    def _sync_saving_ui(self) -> None:
-        # Start visible only when not saving
-        self.start_save_btn.setVisible(not self._saving_active)
-
-        # Pause/Stop visible only when saving
-        self.pause_save_btn.setVisible(self._saving_active)
-        self.stop_save_btn.setVisible(self._saving_active)
-
-        if not self._saving_active:
-            self.pause_save_btn.setChecked(False)
-            self.pause_save_btn.setText("Pause saving")
-            self._saving_paused = False
-            self.save_last10_btn.setEnabled(False)
-            self.save_last10_btn.setText("Save last 10s")
-            self.save_status_lbl.setText("Saving: OFF")
-            self.save_indicator_lbl.setText("REC: OFF")
-            self.save_indicator_lbl.setStyleSheet("color: #8b0000; font-weight: 700;")
-        else:
-            fn = self._get_filename()
-            if self._saving_paused:
-                self.save_status_lbl.setText(f"Saving: PAUSED → {fn}")
-                self.save_last10_btn.setEnabled(True)
-                # NEW: button text indicates it resumes saving too
-                self.save_last10_btn.setText("Save + Resume (10s)")
-                self.pause_save_btn.setText("Resume saving")
-                self.save_indicator_lbl.setText("REC: PAUSE")
-                self.save_indicator_lbl.setStyleSheet("color: #b8860b; font-weight: 700;")
-            else:
-                self.save_status_lbl.setText(f"Saving: ON → {fn}")
-                self.save_last10_btn.setEnabled(False)
-                self.save_last10_btn.setText("Save last 10s")
-                self.pause_save_btn.setText("Pause saving")
-                self.save_indicator_lbl.setText("REC: ON")
-                self.save_indicator_lbl.setStyleSheet("color: #0a7a20; font-weight: 700;")
-        self._emit_ui_state()
-
-    def _emit_ui_state(self) -> None:
-        state = {
-            "saving_active": bool(self._saving_active),
-            "saving_paused": bool(self._saving_paused),
-            "display_paused": bool(self._paused),
-            "filename": self._get_filename(),
-            "link_connected": bool(self._link_connected),
-            "show_raw_values": bool(self._show_raw_values),
-            "window_seconds": float(self._window_seconds),
-        }
-        try:
-            self.ui_state_changed.emit(json.dumps(state, separators=(",", ":")))
-        except Exception:
-            pass
-
-    # -------------------------------------------------
-    # Guards
-    # -------------------------------------------------
-    def _confirm(self, title: str, text: str) -> bool:
-        resp = QtWidgets.QMessageBox.question(
-            self,
-            title,
-            text,
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-            QtWidgets.QMessageBox.StandardButton.No,
-        )
-        return resp == QtWidgets.QMessageBox.StandardButton.Yes
-
-    def _prompt_igniter_password(self) -> bool:
-        pw, ok = QtWidgets.QInputDialog.getText(
-            self,
-            "Igniter arming",
-            "Enter igniter password:",
-            QtWidgets.QLineEdit.EchoMode.Password,
-        )
-        if not ok:
-            self.cmd_status_lbl.setText("Igniter: cancelled")
-            return False
-        if not self._verify_igniter_password(pw.strip()):
-            self.cmd_status_lbl.setText("Igniter: wrong password")
-            return False
-        return True
-
-    # -------------------------------------------------
-    # Saving UI callbacks
-    # -------------------------------------------------
     def _on_start_saving(self) -> None:
         if self._saving_active:
             return
@@ -797,23 +910,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._saving_active = True
         self._saving_paused = False
         self.start_saving.emit(fn)
-        self.pause_saving.emit(False)  # ensure running
+        self.pause_saving.emit(False)
         self._sync_saving_ui()
 
     def _on_stop_saving(self) -> None:
         if not self._saving_active:
             return
-
-        if not self._confirm(
-            "Stop saving?",
-            "This will stop writing data to the CSV file.\n\nStop saving now?",
-        ):
+        if not self._confirm("Stop saving?", "This will stop writing data to the CSV file.\n\nStop saving now?"):
             return
-
         self._saving_active = False
         self._saving_paused = False
         self.stop_saving.emit()
-        self.pause_saving.emit(False)
         self._sync_saving_ui()
 
     def _on_pause_saving_toggled(self, checked: bool) -> None:
@@ -825,919 +932,112 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_saving_ui()
 
     def _on_save_last_10s(self) -> None:
-        """
-        NEW behavior:
-        - When saving is paused, this does:
-            1) save last 10s
-            2) resume saving immediately
-        - UI updates accordingly (button text + pause toggle)
-        """
+        """While paused: write the last 10 s to the session file, then resume."""
         if not self._saving_active or not self._saving_paused:
             return
-
         fn = self._get_filename()
-
-        # 1) Save last 10 seconds
         self.save_last_10s.emit(fn)
-
-        # 2) Resume saving immediately
         self._saving_paused = False
-        # blockSignals avoids recursion via toggled signal
         self.pause_save_btn.blockSignals(True)
         self.pause_save_btn.setChecked(False)
         self.pause_save_btn.blockSignals(False)
-
         self.pause_saving.emit(False)
-
-        # 3) Update UI
-        self.save_status_lbl.setText(f"Saved 10s, resumed → {fn}")
         self._sync_saving_ui()
+        self.save_status_lbl.setText(f"Saved 10s, resumed → {Path(fn).name}")
 
-    # -------------------------------------------------
-    # Command handling
-    # -------------------------------------------------
-    def _do_send_command(self, cmd: str, on: bool) -> None:
-        if self._send_command is None:
-            self.cmd_status_lbl.setText("ACK: no radio hooked up")
-            return
-
-        # Guard igniter
-        if cmd.upper() == "I" and on:
-            if not self._prompt_igniter_password():
-                return
-
-            if not self._confirm(
-                "IGNITER ON",
-                "You are about to turn the IGNITER ON.\n\nAre you absolutely sure?",
-                ):
-                    self.cmd_status_lbl.setText("Igniter: aborted")
-                    return
-
-        # Keep telemetry capture running for ignition sequence starts.
-        if on and cmd.upper() == "I":
-            self._ensure_saving_active_for_ignition()
-
-        self._send_command(cmd, on)
-        self.cmd_status_lbl.setText(f"Sent: {cmd} {'ON' if on else 'OFF'} (waiting...)")
-
-    # -------------------------------------------------
-    # UI callbacks
-    # -------------------------------------------------
-    def _on_pause_toggled(self, checked: bool) -> None:
-        # display pause only (does NOT affect saving)
-        self._paused = checked
-        self.pause_btn.setText("Resume" if checked else "Pause")
+    def _sync_saving_ui(self) -> None:
+        self.start_save_btn.setVisible(not self._saving_active)
+        self.pause_save_btn.setVisible(self._saving_active)
+        self.stop_save_btn.setVisible(self._saving_active)
+        self.filename_edit.setEnabled(not self._saving_active)
+        if not self._saving_active:
+            self.pause_save_btn.setChecked(False)
+            self.pause_save_btn.setText("Pause saving")
+            self.save_last10_btn.setEnabled(False)
+            self.save_last10_btn.setText("Save last 10s")
+            self.save_status_lbl.setText("Saving: OFF")
+        elif self._saving_paused:
+            self.save_status_lbl.setText(f"Paused → {Path(self._get_filename()).name}")
+            self.save_last10_btn.setEnabled(True)
+            self.save_last10_btn.setText("Save + Resume (10s)")
+            self.pause_save_btn.setText("Resume saving")
+        else:
+            self.save_status_lbl.setText(f"Writing → {Path(self._get_filename()).name}")
+            self.save_last10_btn.setEnabled(False)
+            self.save_last10_btn.setText("Save last 10s")
+            self.pause_save_btn.setText("Pause saving")
         self._emit_ui_state()
 
-    def _on_window_changed(self, value: int) -> None:
-        self._window_seconds = float(value)
-        self.window_value_lbl.setText(f"{value} s")
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-    def _on_filter_toggled(self, checked: bool) -> None:
-        self._filter_enabled = bool(checked)
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-    def _on_filter_changed(self, value: int) -> None:
-        self._ema_alpha = float(value) / 100.0
-        self.filter_value_lbl.setText(f"{self._ema_alpha:.2f}")
-        self._reset_filter_state()
-
-    def _on_reset_window_control(self) -> None:
-        self.window_slider.setValue(int(self._default_window_seconds))
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-    def _on_reset_filter_control(self) -> None:
-        self.filter_chk.setChecked(self._default_filter_enabled)
-        self.filter_slider.setValue(int(round(self._default_ema_alpha * 100.0)))
-        self.filter_value_lbl.setText(f"{self._default_ema_alpha:.2f}")
-        self._reset_filter_state()
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-    def _on_raw_values_toggled(self, checked: bool) -> None:
-        self.raw_values_btn.setText("Show calibrated" if checked else "Show raw")
-        self._show_raw_values = bool(checked)
-        self._rebuild_display_series_from_history()
-        self._recompute_window_maxes()
-        self._update_labels()
-        self._redraw()
-
-    def _rebuild_display_series_from_history(self) -> None:
-        if not self._xs:
-            self._raw_ch0.clear()
-            self._raw_ch1.clear()
-            self._flt_ch0.clear()
-            self._flt_ch1.clear()
-            self._raw_load.clear()
-            self._flt_load.clear()
-            return
-
-        self._raw_ch0.clear()
-        self._raw_ch1.clear()
-        self._flt_ch0.clear()
-        self._flt_ch1.clear()
-        self._flt_iadc.clear()
-        self._flt_batt.clear()
-        self._raw_load.clear()
-        self._flt_load.clear()
-        self._reset_filter_state()
-
-        if self._show_raw_values:
-            src0 = list(self._hist_ch0_raw)
-            src1 = list(self._hist_ch1_raw)
-            src_load = list(self._hist_load_raw)
-        else:
-            src0 = list(self._hist_ch0_cal)
-            src1 = list(self._hist_ch1_cal)
-            src_load = list(self._hist_load_cal)
-        yi = list(self._raw_iadc)
-        yb = list(self._raw_batt)
-
-        n = min(len(src0), len(src1), len(src_load), len(yi), len(yb))
-        if n <= 0:
-            return
-
-        a = self._ema_alpha
-        for i in range(n):
-            c0 = float(src0[i])
-            c1 = float(src1[i])
-            cl = float(src_load[i])
-            ci = float(yi[i])
-            cb = float(yb[i])
-            self._raw_ch0.append(c0)
-            self._raw_ch1.append(c1)
-            self._raw_load.append(cl)
-            if self._ema_ch0 is None:
-                self._ema_ch0 = c0
-                self._ema_ch1 = c1
-                self._ema_iadc = ci
-                self._ema_batt = cb
-                self._ema_load = cl
-            else:
-                self._ema_ch0 = (1.0 - a) * self._ema_ch0 + a * c0
-                self._ema_ch1 = (1.0 - a) * self._ema_ch1 + a * c1
-                self._ema_iadc = (1.0 - a) * self._ema_iadc + a * ci
-                self._ema_batt = (1.0 - a) * self._ema_batt + a * cb
-                self._ema_load = (1.0 - a) * self._ema_load + a * cl
-            self._flt_ch0.append(float(self._ema_ch0))
-            self._flt_ch1.append(float(self._ema_ch1))
-            self._flt_iadc.append(float(self._ema_iadc))
-            self._flt_batt.append(float(self._ema_batt))
-            self._flt_load.append(float(self._ema_load))
-
-    def _reset_filter_state(self) -> None:
-        self._ema_ch0 = None
-        self._ema_ch1 = None
-        self._ema_iadc = None
-        self._ema_batt = None
-        self._ema_load = None
-
-    def _clear(self) -> None:
-        self._xs.clear()
-        self._raw_ch0.clear()
-        self._raw_ch1.clear()
-        self._raw_iadc.clear()
-        self._raw_batt.clear()
-        self._hist_ch0_raw.clear()
-        self._hist_ch1_raw.clear()
-        self._hist_ch0_cal.clear()
-        self._hist_ch1_cal.clear()
-        self._hist_load_raw.clear()
-        self._hist_load_cal.clear()
-        self._flt_ch0.clear()
-        self._flt_ch1.clear()
-        self._flt_iadc.clear()
-        self._flt_batt.clear()
-        self._raw_load.clear()
-        self._flt_load.clear()
-
-        self._max_ch0 = self._max_ch1 = self._max_iadc = self._max_batt = None
-        self._min_ch0 = self._min_ch1 = self._min_iadc = self._min_batt = None
-        self._reset_filter_state()
-        self._stream_t0_mono = None
-        self._latest_sample = None
-        self._last_real_sample = None
-        self._prev_real_sample = None
-        self._last_plot_refresh_mono = 0.0
-        self._last_stats_refresh_mono = 0.0
-        self._update_labels()
-        self._redraw()
-
-    def _reset_calibration_points(self) -> None:
-        self._calib_points_ch0.clear()
-        self._calib_points_ch1.clear()
-        self._calib_pending_channel = None
-        self._calib_pending_samples.clear()
-        self.raw_stream_enabled.emit(False)
-        self.calib_status_lbl.setText("Calib: reset")
-
-    @staticmethod
-    def _split_weight_thrust(value: float) -> tuple[float, float]:
-        signed = float(value)
-        weight = max(0.0, -signed)
-        thrust = max(0.0, signed)
-        return weight, thrust
-
-    # -------------------------------------------------
-    # Window view helpers (slice only; do NOT delete history)
-    # -------------------------------------------------
-    def _get_active_series(self) -> Tuple[list, list, list, list, list]:
-        xs = list(self._xs)
-        if self._filter_enabled:
-            y0 = list(self._flt_ch0)
-            y1 = list(self._flt_ch1)
-            y2 = list(self._flt_iadc)
-            y3 = list(self._flt_batt)
-        else:
-            y0 = list(self._raw_ch0)
-            y1 = list(self._raw_ch1)
-            y2 = list(self._raw_iadc)
-            y3 = list(self._raw_batt)
-
-        if not xs:
-            return [], [], [], [], []
-
-        cutoff = xs[-1] - self._window_seconds
-        i0 = 0
-        for i, x in enumerate(xs):
-            if x >= cutoff:
-                i0 = i
-                break
-
-        return xs[i0:], y0[i0:], y1[i0:], y2[i0:], y3[i0:]
-
-    def _get_active_load_series(self) -> tuple[list, list]:
-        xs = list(self._xs)
-        y = list(self._flt_load) if self._filter_enabled else list(self._raw_load)
-        if not xs:
-            return [], []
-        cutoff = xs[-1] - self._window_seconds
-        i0 = 0
-        for i, x in enumerate(xs):
-            if x >= cutoff:
-                i0 = i
-                break
-        return xs[i0:], y[i0:]
-
-    def _recompute_window_maxes(self) -> None:
-        xs, y0, y1, y2, y3 = self._get_active_series()
-        if not xs:
-            self._max_ch0 = self._max_ch1 = self._max_iadc = self._max_batt = None
-            self._min_ch0 = self._min_ch1 = self._min_iadc = self._min_batt = None
-            return
-        self._max_ch0 = max(y0) if y0 else None
-        self._max_ch1 = max(y1) if y1 else None
-        self._max_iadc = max(y2) if y2 else None
-        self._max_batt = max(y3) if y3 else None
-        self._min_ch0 = min(y0) if y0 else None
-        self._min_ch1 = min(y1) if y1 else None
-        self._min_iadc = min(y2) if y2 else None
-        self._min_batt = min(y3) if y3 else None
-
-    def _update_labels(self) -> None:
-        def ff(v):
-            return "—" if v is None else f"{v:.3f}"
-
-        ws = int(self._window_seconds)
-        mode = "F" if self._filter_enabled else "R"
-
-        self.max_ch0_lbl.setText(f"Max Weight ({ws}s) [{mode}]: {ff(self._max_ch0)}")
-        self.max_ch1_lbl.setText(f"Max Thrust ({ws}s) [{mode}]: {ff(self._max_ch1)}")
-        self.max_iadc_lbl.setText(f"Max Tank Pressure ({ws}s) [{mode}]: {ff(self._max_iadc)}")
-        self.max_batt_lbl.setText(f"Max BattV ({ws}s) [{mode}]: {ff(self._max_batt)}")
-        self.min_ch0_lbl.setText(f"Min Weight ({ws}s) [{mode}]: {ff(self._min_ch0)}")
-        self.min_ch1_lbl.setText(f"Min Thrust ({ws}s) [{mode}]: {ff(self._min_ch1)}")
-        self.min_iadc_lbl.setText(f"Min Tank Pressure ({ws}s) [{mode}]: {ff(self._min_iadc)}")
-        self.min_batt_lbl.setText(f"Min BattV ({ws}s) [{mode}]: {ff(self._min_batt)}")
-
-        if not self._xs:
-            self.cur_ch0_lbl.setText("Cur Weight: —")
-            self.cur_ch1_lbl.setText("Cur Thrust: —")
-            self.cur_iadc_lbl.setText("Cur Tank Pressure: —")
-            self.cur_batt_lbl.setText("Cur BattV: —")
-            return
-
-        if self._filter_enabled:
-            c0 = self._flt_ch0[-1] if self._flt_ch0 else None
-            c1 = self._flt_ch1[-1] if self._flt_ch1 else None
-            ci = self._flt_iadc[-1] if self._flt_iadc else None
-            cb = self._flt_batt[-1] if self._flt_batt else None
-        else:
-            c0 = self._raw_ch0[-1] if self._raw_ch0 else None
-            c1 = self._raw_ch1[-1] if self._raw_ch1 else None
-            ci = self._raw_iadc[-1] if self._raw_iadc else None
-            cb = self._raw_batt[-1] if self._raw_batt else None
-
-        self.cur_ch0_lbl.setText(f"Cur Weight [{mode}]: {ff(c0)}")
-        self.cur_ch1_lbl.setText(f"Cur Thrust [{mode}]: {ff(c1)}")
-        self.cur_iadc_lbl.setText(f"Cur Tank Pressure [{mode}]: {ff(ci)}")
-        self.cur_batt_lbl.setText(f"Cur BattV [{mode}]: {ff(cb)}")
-
-    def _redraw(self) -> None:
-        xs, y0, y1, y2, y3 = self._get_active_series()
-        load_xs, load_y = self._get_active_load_series()
-        load_peak = max((abs(v) for v in load_y), default=0.0)
-        load_full = max(float(self._load_plot_min_half_span), float(load_peak), 0.1)
-        self.p_load.setYRange(-load_full, load_full, padding=0.02)
-        self.p_load.getAxis("left").setTicks([[
-            (-load_full, f"{-load_full:.1f}"),
-            (-0.5 * load_full, f"{-0.5 * load_full:.1f}"),
-            (0.0, "0"),
-            (0.5 * load_full, f"{0.5 * load_full:.1f}"),
-            (load_full, f"{load_full:.1f}"),
-        ]])
-
-        if load_xs and load_y:
-            self.c0.setData(load_xs, load_y)
-            self.c1.setData([], [])
-        else:
-            self.c0.setData([], [])
-            self.c1.setData([], [])
-        self.c2.setData(xs, y2)
-        self.c3.setData(xs, y3)
-
-        if xs:
-            xmin = xs[-1] - self._window_seconds
-            xmax = xs[-1]
-            for p in (self.p_load, self.p2, self.p3):
-                p.setXRange(xmin, xmax, padding=0)
-
-    @QtCore.pyqtSlot(float, float)
-    def on_data_rate(self, bytes_per_s: float, packets_per_s: float) -> None:
-        kbps = (float(bytes_per_s) * 8.0) / 1000.0
-        self.data_rate_lbl.setText(f"Rate: {kbps:.1f} kbps ({packets_per_s:.0f} pkt/s)")
-
-    @QtCore.pyqtSlot(bool)
-    def set_link_connected(self, connected: bool) -> None:
-        self._link_connected = bool(connected)
-        if not self._link_connected:
-            # Do not consume stale in-flight samples once the link drops.
-            self._latest_sample = None
-            # Prevent disconnected-era extrapolation from affecting reconnect.
-            self._last_real_sample = None
-            self._prev_real_sample = None
-        self._emit_ui_state()
-
-    # -------------------------------------------------
-    # Data entry
-    # -------------------------------------------------
-    @QtCore.pyqtSlot(float, float, float, float, float, float, float)
-    def on_sample(
-        self,
-        t_mono: float,
-        ch0_raw: float,
-        ch1_raw: float,
-        ch0_cal: float,
-        ch1_cal: float,
-        tank_pressure: float,
-        battery_voltage: float,
-    ) -> None:
-        self._latest_sample = (
-            float(t_mono),
-            float(ch0_raw),
-            float(ch1_raw),
-            float(ch0_cal),
-            float(ch1_cal),
-            float(tank_pressure),
-            float(battery_voltage),
-        )
-        self.sample_consumed.emit()
-
-    def _append_processed_sample(
-        self,
-        t_mono: float,
-        ch0_raw: float,
-        ch1_raw: float,
-        ch0_cal: float,
-        ch1_cal: float,
-        internal_adc: float,
-        battery_voltage: float,
-    ) -> None:
-        if self._stream_t0_mono is None:
-            self._stream_t0_mono = t_mono
-        t_seconds = t_mono - self._stream_t0_mono
-
-        self._xs.append(float(t_seconds))
-        weight_raw, thrust_raw = self._split_weight_thrust(ch1_raw)
-        weight_cal, thrust_cal = self._split_weight_thrust(ch1_cal)
-        self._hist_ch0_raw.append(weight_raw)
-        self._hist_ch1_raw.append(thrust_raw)
-        self._hist_ch0_cal.append(weight_cal)
-        self._hist_ch1_cal.append(thrust_cal)
-        self._hist_load_raw.append(float(ch1_raw))
-        self._hist_load_cal.append(float(ch1_cal))
-        ch0 = weight_raw if self._show_raw_values else weight_cal
-        ch1 = thrust_raw if self._show_raw_values else thrust_cal
-        load = float(ch1_raw) if self._show_raw_values else float(ch1_cal)
-        self._raw_ch0.append(ch0)
-        self._raw_ch1.append(ch1)
-        self._raw_load.append(load)
-        self._raw_iadc.append(float(internal_adc))
-        self._raw_batt.append(float(battery_voltage))
-
-        a = self._ema_alpha
-        if self._ema_ch0 is None:
-            self._ema_ch0 = float(ch0)
-            self._ema_ch1 = float(ch1)
-            self._ema_iadc = float(internal_adc)
-            self._ema_batt = float(battery_voltage)
-            self._ema_load = float(load)
-        else:
-            self._ema_ch0 = (1.0 - a) * self._ema_ch0 + a * float(ch0)
-            self._ema_ch1 = (1.0 - a) * self._ema_ch1 + a * float(ch1)
-            self._ema_iadc = (1.0 - a) * self._ema_iadc + a * float(internal_adc)
-            self._ema_batt = (1.0 - a) * self._ema_batt + a * float(battery_voltage)
-            self._ema_load = (1.0 - a) * self._ema_load + a * float(load)
-
-        self._flt_ch0.append(float(self._ema_ch0))
-        self._flt_ch1.append(float(self._ema_ch1))
-        self._flt_iadc.append(float(self._ema_iadc))
-        self._flt_batt.append(float(self._ema_batt))
-        self._flt_load.append(float(self._ema_load))
-
-    def _consume_latest_sample(self) -> None:
-        if self._paused:
-            self._latest_sample = None
-            return
-        now = time.monotonic()
-        used_sample = False
-
-        if self._latest_sample is not None:
-            t_mono, ch0_raw, ch1_raw, ch0_cal, ch1_cal, internal_adc, battery_voltage = self._latest_sample
-            self._latest_sample = None
-            sample_age = now - t_mono
-            if sample_age > self._max_sample_lag_s:
-                # After reconnect/idle gaps, accept the first returned packet and
-                # stamp it to "now" so plotting can resume immediately.
-                if (self._last_real_sample is None) or ((now - self._last_real_sample[0]) > self._no_data_synth_max_age_s):
-                    t_mono = now
-                    sample_age = 0.0
-            if sample_age <= self._max_sample_lag_s:
-                self._append_processed_sample(
-                    t_mono, ch0_raw, ch1_raw, ch0_cal, ch1_cal, internal_adc, battery_voltage
-                )
-                self._prev_real_sample = self._last_real_sample
-                self._last_real_sample = (
-                    t_mono, ch0_raw, ch1_raw, ch0_cal, ch1_cal, internal_adc, battery_voltage
-                )
-                used_sample = True
-
-        if not used_sample:
-            return
-
-        self._redraw()
-        self._last_plot_refresh_mono = now
-        if (now - self._last_stats_refresh_mono) >= self._stats_refresh_interval_s:
-            self._recompute_window_maxes()
-            self._update_labels()
-            self._last_stats_refresh_mono = now
-
-    @QtCore.pyqtSlot(float, float, float, float)
-    def on_raw_sample(self, t_mono: float, ch0_raw: float, ch1_raw: float, iadc_raw: float) -> None:
-        _ = t_mono  # timestamp retained in signal for future tuning
-        self._raw_ch0_recent.append(float(ch0_raw))
-        self._raw_ch1_recent.append(float(ch1_raw))
-        if self._cal_stream_addr is not None:
-            try:
-                payload = (
-                    f"{float(t_mono):.6f},{float(ch0_raw):.9g},{float(ch1_raw):.9g},{float(iadc_raw):.9g}"
-                ).encode("ascii")
-                self._cal_stream_sock.sendto(payload, self._cal_stream_addr)
-            except Exception:
-                pass
-
-        # Calibration capture (averaging)
-        if self._calib_pending_channel is None:
-            return
-
-        if self._calib_pending_channel == 0:
-            self._calib_pending_samples.append(float(ch0_raw))
-        else:
-            self._calib_pending_samples.append(float(ch1_raw))
-
-        if self._calib_pending_progress_cb is not None:
-            self._calib_pending_progress_cb(
-                len(self._calib_pending_samples), self._calib_samples_per_point
-            )
-
-        if len(self._calib_pending_samples) >= self._calib_samples_per_point:
-            # channel = self._calib_pending_channel
-            avg = sum(self._calib_pending_samples) / len(self._calib_pending_samples)
-
-            cb = self._calib_pending_callback
-            pcb = self._calib_pending_progress_cb
-            self._calib_pending_channel = None
-            self._calib_pending_samples.clear()
-            self._calib_pending_callback = None
-            self._calib_pending_progress_cb = None
-            if cb is not None:
-                cb(avg)
-            if pcb is not None:
-                pcb(self._calib_samples_per_point, self._calib_samples_per_point)
-
-    # -------------------------------------------------
-    # Calibration helpers
-    # -------------------------------------------------
-    def _open_external_calibration_gui(self) -> None:
+    def _emit_ui_state(self) -> None:
+        state = {"saving_active": self._saving_active, "saving_paused": self._saving_paused,
+                 "display_paused": self._paused, "filename": self._get_filename(),
+                 "link_connected": self._link_connected, "show_raw_values": self._show_raw,
+                 "window_seconds": self._window_seconds}
         try:
-            if self._cal_editor_proc is not None and self._cal_editor_proc.poll() is None:
-                self.calib_status_lbl.setText("Calib: external editor already open")
-                return
+            self.ui_state_changed.emit(json.dumps(state, separators=(",", ":")))
         except Exception:
-            self._cal_editor_proc = None
+            pass
 
-        script = Path(__file__).with_name("edit_calibration_gui.py")
-        calib_path = self._get_calibration_filename()
+    # ------------------------------------------------------------------
+    # Calibration
+    # ------------------------------------------------------------------
+    def _refresh_calibration_watch(self) -> None:
         try:
-            tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            tmp.bind(("127.0.0.1", 0))
-            raw_port = int(tmp.getsockname()[1])
-            tmp.close()
-            self._cal_stream_addr = ("127.0.0.1", raw_port)
-            self._cal_editor_proc = subprocess.Popen([
-                sys.executable,
-                str(script),
-                calib_path,
-                "--raw-port",
-                str(raw_port),
-            ], start_new_session=True)
-            self.raw_stream_enabled.emit(True)
-            self._cal_stream_watchdog.start()
-            self.calib_status_lbl.setText("Calib: opened external editor")
-        except Exception as e:
-            self._cal_stream_addr = None
-            self.calib_status_lbl.setText(f"Calib: failed to open editor ({e})")
+            watched = list(self._calib_file_watcher.files())
+            if watched:
+                self._calib_file_watcher.removePaths(watched)
+            path = Path(self._get_calibration_filename()).expanduser().resolve()
+            if path.exists():
+                self._calib_file_watcher.addPath(str(path))
+        except Exception:
+            pass
 
-    def _on_cal_editor_watchdog(self) -> None:
-        if self._cal_editor_proc is None:
-            self._cal_stream_watchdog.stop()
-            self._cal_stream_addr = None
-            self.raw_stream_enabled.emit(False)
-            return
-        if self._cal_editor_proc.poll() is None:
-            return
-        self._cal_stream_watchdog.stop()
-        self._cal_editor_proc = None
-        self._cal_stream_addr = None
-        self.raw_stream_enabled.emit(False)
+    def _on_calibration_filename_edited(self) -> None:
+        self._refresh_calibration_watch()
+        self.calibration_path_changed.emit(self._get_calibration_filename())
+        self.calib_status_lbl.setText("Calibration path updated, reload requested")
+
+    def _on_calibration_file_changed(self, _path: str) -> None:
+        self.calibration_saved.emit()
+        self.calib_status_lbl.setText("Calibration file changed: reloaded")
+        QtCore.QTimer.singleShot(150, self._refresh_calibration_watch)
 
     def _reload_calibration_from_file(self) -> None:
         self.calibration_saved.emit()
         self._refresh_calibration_watch()
-        self.calib_status_lbl.setText("Calib: reload requested")
+        self.calib_status_lbl.setText("Reload requested")
 
-    def on_calibration_reload_status(self, loaded: bool) -> None:
-        if loaded:
-            self.calib_status_lbl.setText("Calib: reload succeeded")
-        else:
-            self.calib_status_lbl.setText("Calib: reload failed (using defaults)")
-
-    def _open_calibration_dialog(self, channel: int) -> None:
-        if self._active_calib_dialog is not None:
-            self._active_calib_dialog.raise_()
-            self._active_calib_dialog.activateWindow()
+    def open_calibration_window(self) -> None:
+        from calibration_gui import CalibrationWindow
+        if self._cal_window is not None:
+            self._cal_window.show()
+            self._cal_window.raise_()
+            self._cal_window.activateWindow()
             return
+        self._cal_window = CalibrationWindow(self._get_calibration_filename())
+        self._cal_window.saved.connect(self._on_calibration_window_saved)
+        self._cal_window.closed.connect(self._on_calibration_window_closed)
+        self._cal_window.resize(1280, 900)
+        self._cal_window.show()
 
-        points = self._calib_points_ch0 if channel == 0 else self._calib_points_ch1
-        self.raw_stream_enabled.emit(True)
-
-        def start_capture(ch: int, done_cb, progress_cb) -> None:
-            if self._calib_pending_channel is not None:
-                self.calib_status_lbl.setText("Calib: capture in progress, please wait")
-                return
-            if len(self._raw_ch0_recent) < 5 or len(self._raw_ch1_recent) < 5:
-                self.calib_status_lbl.setText("Calib: not enough samples yet")
-                return
-            self.raw_stream_enabled.emit(True)
-            self._calib_pending_channel = ch
-            self._calib_pending_samples.clear()
-            self._calib_pending_callback = done_cb
-            self._calib_pending_progress_cb = progress_cb
-
-        dlg = _CalibrationDialog(
-            channel=channel,
-            samples_per_point=self._calib_samples_per_point,
-            start_capture=start_capture,
-            existing_points=points,
-            parent=self,
-        )
-        self._active_calib_dialog = dlg
-
-        def on_finished(result: int) -> None:
-            if result == int(QtWidgets.QDialog.DialogCode.Accepted):
-                new_points = dlg.points()
-                if channel == 0:
-                    self._calib_points_ch0 = new_points
-                else:
-                    self._calib_points_ch1 = new_points
-                self.calib_status_lbl.setText(
-                    f"Calib: Ch{channel} points set ({len(new_points)} point(s))"
-                )
-            # Ensure calibration capture state is always reset on dialog exit.
-            self._calib_pending_channel = None
-            self._calib_pending_samples.clear()
-            self._calib_pending_callback = None
-            self._calib_pending_progress_cb = None
-            self.raw_stream_enabled.emit(False)
-            self._active_calib_dialog = None
-            dlg.deleteLater()
-
-        dlg.finished.connect(on_finished)
-        dlg.open()
-
-    def closeEvent(self, event) -> None:  # type: ignore[override]
-        self._cal_stream_addr = None
-        self.raw_stream_enabled.emit(False)
-        try:
-            self._cal_stream_watchdog.stop()
-        except Exception:
-            pass
-        try:
-            self._cal_stream_sock.close()
-        except Exception:
-            pass
-        try:
-            if self._cal_editor_proc is not None and self._cal_editor_proc.poll() is None:
-                self._cal_editor_proc.terminate()
-                try:
-                    self._cal_editor_proc.wait(timeout=1.0)
-                except Exception:
-                    self._cal_editor_proc.kill()
-                    self._cal_editor_proc.wait(timeout=1.0)
-        except Exception:
-            pass
-        self._cal_editor_proc = None
-        super().closeEvent(event)
-
-    def _verify_igniter_password(self, password: str) -> bool:
-        if not IGNITER_AUTH_FILE.exists():
-            self.cmd_status_lbl.setText("Igniter: auth file missing")
-            return False
-        try:
-            data = json.loads(IGNITER_AUTH_FILE.read_text())
-            salt_hex = data.get("salt_hex", "")
-            hash_hex = data.get("hash_hex", "")
-            iterations = int(data.get("iterations", 120000))
-            if not salt_hex or not hash_hex:
-                return False
-            salt = bytes.fromhex(salt_hex)
-            expected = bytes.fromhex(hash_hex)
-            candidate = hashlib.pbkdf2_hmac(
-                "sha256", password.encode("utf-8"), salt, iterations
-            )
-            return hmac.compare_digest(candidate, expected)
-        except Exception:
-            return False
-
-    def _save_calibration(self) -> None:
-        points0 = []
-        points1 = list(self._calib_points_ch1)
-        has_ch0 = False
-        has_ch1 = len(points1) >= 3
-        if not has_ch1:
-            self.calib_status_lbl.setText("Calib: capture at least 3 points for Ch1")
-            return
-
-        def fit_line(xs: list[float], ys: list[float]) -> tuple[float, float]:
-            n = float(len(xs))
-            sx = sum(xs)
-            sy = sum(ys)
-            sxx = sum(x * x for x in xs)
-            sxy = sum(x * y for x, y in zip(xs, ys))
-            denom = (n * sxx) - (sx * sx)
-            if denom == 0.0:
-                raise ValueError("degenerate calibration points")
-            m = (n * sxy - sx * sy) / denom
-            b = (sy - m * sx) / n
-            return m, b
-
-        def fit_line_through_zero(xs: list[float], ys: list[float]) -> float:
-            denom = sum(x * x for x in xs)
-            if denom == 0.0:
-                raise ValueError("degenerate calibration points")
-            return sum(x * y for x, y in zip(xs, ys)) / denom
-
-        def fit_poly2(xs: list[float], ys: list[float]) -> tuple[float, float, float]:
-            # Least-squares quadratic fit: y = a*x^2 + b*x + c
-            n = float(len(xs))
-            sx = sum(xs)
-            sx2 = sum(x * x for x in xs)
-            sx3 = sum(x * x * x for x in xs)
-            sx4 = sum(x * x * x * x for x in xs)
-            sy = sum(ys)
-            sxy = sum(x * y for x, y in zip(xs, ys))
-            sx2y = sum((x * x) * y for x, y in zip(xs, ys))
-
-            # Solve normal equations using Gaussian elimination
-            a11, a12, a13 = sx4, sx3, sx2
-            a21, a22, a23 = sx3, sx2, sx
-            a31, a32, a33 = sx2, sx, n
-            b1, b2, b3 = sx2y, sxy, sy
-
-            # Forward elimination
-            if a11 == 0.0:
-                raise ValueError("degenerate calibration points")
-            f21 = a21 / a11
-            f31 = a31 / a11
-            a21 -= f21 * a11
-            a22 -= f21 * a12
-            a23 -= f21 * a13
-            b2 -= f21 * b1
-            a31 -= f31 * a11
-            a32 -= f31 * a12
-            a33 -= f31 * a13
-            b3 -= f31 * b1
-
-            if a22 == 0.0:
-                raise ValueError("degenerate calibration points")
-            f32 = a32 / a22
-            a32 -= f32 * a22
-            a33 -= f32 * a23
-            b3 -= f32 * b2
-
-            if a33 == 0.0:
-                raise ValueError("degenerate calibration points")
-
-            # Back substitution
-            c = b3 / a33
-            b = (b2 - a23 * c) / a22
-            a = (b1 - a12 * b - a13 * c) / a11
-            return a, b, c
-
-        def fit_poly2_through_zero(xs: list[float], ys: list[float]) -> tuple[float, float]:
-            # Fit y = a*x^2 + b*x with c=0
-            sx2 = sum(x * x for x in xs)
-            sx3 = sum(x * x * x for x in xs)
-            sx4 = sum(x * x * x * x for x in xs)
-            sxy = sum(x * y for x, y in zip(xs, ys))
-            sx2y = sum((x * x) * y for x, y in zip(xs, ys))
-
-            # Solve 2x2
-            det = sx4 * sx2 - sx3 * sx3
-            if det == 0.0:
-                raise ValueError("degenerate calibration points")
-            a = (sx2y * sx2 - sxy * sx3) / det
-            b = (sx4 * sxy - sx3 * sx2y) / det
-            return a, b
-
-        def sse_line(xs: list[float], ys: list[float], m: float, b: float) -> float:
-            return sum((y - (m * x + b)) ** 2 for x, y in zip(xs, ys))
-
-        def sse_poly2(xs: list[float], ys: list[float], a: float, b: float, c: float) -> float:
-            return sum((y - (a * x * x + b * x + c)) ** 2 for x, y in zip(xs, ys))
-
-        def aic(sse: float, n: int, k: int) -> float:
-            if n <= 0:
-                return float("inf")
-            if sse <= 0.0:
-                sse = 1e-18
-            return n * (math.log(sse / n)) + (2 * k)
-
-        ch0_m = ch0_b = None
-        ch0_x0 = None
-        ch0_poly2 = None
-        ch0_fit_type = None
-        ch1_m = ch1_b = None
-        ch1_poly2 = None
-        ch1_fit_type = None
-        ch1_x0 = None
-        try:
-            if has_ch0:
-                xs0 = [p.ch0_raw for p in points0]
-                ys0 = [p.weight for p in points0]
-                # If 0 kg point exists, force fit through it.
-                zero_points0 = [p for p in points0 if abs(p.weight) < 1e-9]
-                if zero_points0:
-                    ch0_x0 = zero_points0[0].ch0_raw
-                    xs0_shift = [x - ch0_x0 for x in xs0]
-                    ys0_shift = [y - 0.0 for y in ys0]
-                    m0 = fit_line_through_zero(xs0_shift, ys0_shift)
-                    sse_l0 = sse_line(xs0_shift, ys0_shift, m0, 0.0)
-                    aic_l0 = aic(sse_l0, len(xs0_shift), 1)
-
-                    a2, b2 = fit_poly2_through_zero(xs0_shift, ys0_shift)
-                    sse_q0 = sse_poly2(xs0_shift, ys0_shift, a2, b2, 0.0)
-                    aic_q0 = aic(sse_q0, len(xs0_shift), 2)
-
-                    if aic_q0 < aic_l0:
-                        ch0_fit_type = "poly2"
-                        ch0_poly2 = (a2, b2, 0.0)
-                        ch0_m = m0
-                        ch0_b = -m0 * ch0_x0
-                    else:
-                        ch0_fit_type = "linear"
-                        ch0_m = m0
-                        ch0_b = -m0 * ch0_x0
-                else:
-                    ch0_m, ch0_b = fit_line(xs0, ys0)
-                    sse_l0 = sse_line(xs0, ys0, ch0_m, ch0_b)
-                    aic_l0 = aic(sse_l0, len(xs0), 2)
-
-                    ch0_poly2 = fit_poly2(xs0, ys0)
-                    sse_q0 = sse_poly2(xs0, ys0, *ch0_poly2)
-                    aic_q0 = aic(sse_q0, len(xs0), 3)
-
-                    if aic_q0 < aic_l0:
-                        ch0_fit_type = "poly2"
-                    else:
-                        ch0_fit_type = "linear"
-            if has_ch1:
-                xs1 = [p.ch1_raw for p in points1]
-                ys1 = [p.weight for p in points1]
-                zero_points1 = [p for p in points1 if abs(p.weight) < 1e-9]
-                if zero_points1:
-                    ch1_x0 = zero_points1[0].ch1_raw
-                    xs1_shift = [x - ch1_x0 for x in xs1]
-                    ys1_shift = [y - 0.0 for y in ys1]
-                    # Evaluate linear vs quadratic on shifted data, forcing intercept 0
-                    m0 = fit_line_through_zero(xs1_shift, ys1_shift)
-                    sse_l = sse_line(xs1_shift, ys1_shift, m0, 0.0)
-                    aic_l = aic(sse_l, len(xs1_shift), 1)
-
-                    a2, b2 = fit_poly2_through_zero(xs1_shift, ys1_shift)
-                    sse_q = sse_poly2(xs1_shift, ys1_shift, a2, b2, 0.0)
-                    aic_q = aic(sse_q, len(xs1_shift), 2)
-
-                    if aic_q < aic_l:
-                        ch1_fit_type = "poly2"
-                        ch1_poly2 = (a2, b2, 0.0)
-                        # Also keep linear fallback mapped to original x
-                        ch1_m = m0
-                        ch1_b = -m0 * ch1_x0
-                    else:
-                        ch1_fit_type = "linear"
-                        ch1_m = m0
-                        ch1_b = -m0 * ch1_x0
-                else:
-                    # Evaluate linear vs quadratic and pick best by AIC (free intercept)
-                    ch1_m, ch1_b = fit_line(xs1, ys1)
-                    sse_l = sse_line(xs1, ys1, ch1_m, ch1_b)
-                    aic_l = aic(sse_l, len(xs1), 2)
-
-                    ch1_poly2 = fit_poly2(xs1, ys1)
-                    sse_q = sse_poly2(xs1, ys1, *ch1_poly2)
-                    aic_q = aic(sse_q, len(xs1), 3)
-
-                    if aic_q < aic_l:
-                        ch1_fit_type = "poly2"
-                    else:
-                        ch1_fit_type = "linear"
-        except Exception as e:
-            self.calib_status_lbl.setText(f"Calib: fit error ({e})")
-            return
-
-        path = Path(self._get_calibration_filename())
-        # Merge with existing file if present to avoid overwriting channels without data.
-        if path.exists():
-            try:
-                out = json.loads(path.read_text())
-            except Exception:
-                out = {}
-        else:
-            out = {}
-
-        out["version"] = 1
-
-        # Purge legacy 50kg calibration keys from output.
-        out.pop("ch0", None)
-        out.pop("points", None)
-        out.pop("ch0_zero_raw", None)
-        out.pop("ch0_fit", None)
-        if has_ch1:
-            out["ch1"] = {"m": ch1_m, "b": ch1_b}
-            out["points_ch1"] = [{"kg": p.weight, "ch1_raw": p.ch1_raw} for p in points1]
-            if ch1_x0 is not None:
-                out["ch1_zero_raw"] = ch1_x0
-            if ch1_poly2 is not None and ch1_fit_type == "poly2":
-                a, b, c = ch1_poly2
-                out["ch1_fit"] = {"type": "poly2", "a": a, "b": b, "c": c, "x0": ch1_x0}
-            else:
-                out["ch1_fit"] = {"type": "linear", "x0": ch1_x0}
-
-        all_weights = []
-        if has_ch1:
-            all_weights.extend([p.weight for p in points1])
-        out["weights_kg"] = sorted({w for w in all_weights})
-
-        try:
-            path.write_text(json.dumps(out, indent=2))
-        except Exception as e:
-            self.calib_status_lbl.setText(f"Calib: save failed ({e})")
-            return
-
-        saved = []
-        if ch0_m is not None and ch0_b is not None:
-            saved.append("Ch0")
-        if ch1_m is not None and ch1_b is not None:
-            saved.append("Ch1")
-        saved_text = "/".join(saved) if saved else "none"
-        self.calib_status_lbl.setText(f"Calib: saved {saved_text} → {path.resolve()}")
+    def _on_calibration_window_saved(self) -> None:
         self.calibration_saved.emit()
+        self.calib_status_lbl.setText("Calibration saved; reloaded")
+
+    def _on_calibration_window_closed(self) -> None:
+        w = self._cal_window
+        self._cal_window = None
+        if w is not None:
+            w.deleteLater()
+
+    @staticmethod
+    def _set_badge(lbl: QtWidgets.QLabel, text: str, tone: str) -> None:
+        lbl.setText(text)
+        set_prop(lbl, "badge", tone)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._cal_window is not None:
+            if not self._cal_window.close():
+                event.ignore()
+                return
+        super().closeEvent(event)

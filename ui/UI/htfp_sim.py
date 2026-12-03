@@ -177,6 +177,7 @@ class SimBoard:
         self.state = 0
         self.outputs = 0
         self._fire_t: float | None = None
+        self._last_fire_t: float | None = None
         self._complete_t: float | None = None
         self._out = bytearray()
         self._reader = P.FrameReader()
@@ -247,8 +248,11 @@ class SimBoard:
                     self.outputs |= P.OUTPUT_BITS["I"]
                     self.state = 1
                     self._fire_t = self._now()
+                    self._last_fire_t = self._fire_t
                     self._complete_t = None
                 else:
+                    if self.state == 1:
+                        self._last_fire_t = None  # aborted before the pilot opened: nothing burned
                     self.outputs &= ~(P.OUTPUT_BITS["I"] | P.OUTPUT_BITS["P"])
                     self.state = 0
                     self._fire_t = None
@@ -299,12 +303,15 @@ class SimBoard:
         return 0.0
 
     def tank_raw(self, t: float) -> float:
-        if self._fire_t is None:
+        """Tank pressure falls through the burn and refills slowly afterwards."""
+        if self._last_fire_t is None:
             return SIM_TANK_RAW
-        dt = t - self._fire_t - PILOT_OPEN_S
+        dt = t - self._last_fire_t - PILOT_OPEN_S
         if dt < 0:
             return SIM_TANK_RAW
-        return SIM_TANK_RAW - min(1.0, dt / 4.4) * 1100.0
+        if dt < 4.4:
+            return SIM_TANK_RAW - dt / 4.4 * 1100.0
+        return min(SIM_TANK_RAW, SIM_TANK_RAW - 1100.0 + (dt - 4.4) * 20.0)
 
     def _conversion(self, t: float, ch: int) -> tuple[int, int]:
         kg = self.thrust_kg(t)
