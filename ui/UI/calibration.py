@@ -97,7 +97,7 @@ class CaptureGuard:
         return not math.isfinite(value) or value <= self.low or value >= self.high
 
     def fmt(self, v: float) -> str:
-        return f"{v:.7f} V" if self.unit == "V" else f"{v:.1f}"
+        return f"{v * 1e3:.5f} mV" if self.unit == "V" else f"{v:.1f}"
 
     def fmt_spread(self, v: float) -> str:
         return f"{v * 1e6:.2f} uV" if self.unit == "V" else f"{v:.2f}"
