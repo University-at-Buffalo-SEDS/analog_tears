@@ -23,6 +23,11 @@
 #include "htfp_codec.h"
 #include "main.h"
 
+/* Strict -std=c11 on glibc does not define M_PI (it is POSIX, not C). */
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /* ---------------------------------------------------------------- stub state */
 uint32_t SystemCoreClock = 72000000u;
 CoreDebug_Type host_coredebug;
