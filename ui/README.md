@@ -222,8 +222,12 @@ Tokens are never logged.
 - **Live.** Every 150 ms the UI posts the new samples (1000 kg, 50 kg, load,
   tank psi) to `POST /api/ingest/live/HTFP`; an empty batch is the heartbeat.
   The GS shows them in Data › Loadcell › HTFP and records them.
-- **Tank pressure.** Untick **Tank pressure from the HTFP PT** (or
-  `--no-tank-pt`) when the valve board provides it: the board stops the PT
-  stream, the live batches and the SD file say `tank_pressure_disabled`, and
-  the GS keeps the valve board PT. The GS picks one tank source per fire
+- **Tank pressure.** Untick **Tank PT connected to the HTFP** (or start with
+  `--no-tank-pt`) when no PT is plugged into the HTFP, for example when it only
+  logs the load cells, with no PT, igniter or valves connected, and the valve
+  board has the tank PT. The board stops the PT stream, and the live batches
+  and the SD file say `tank_pressure_disabled`, so the GS records the pressure
+  as disabled at the source rather than as a fault and keeps the valve board PT.
+  The choice is saved in `ui/UI/htfp_ui_settings.json` (not committed) and
+  restored at the next start; `--no-tank-pt` overrides it. The GS picks one tank source per fire
   (the valve board PT when healthy, else the HTFP's).

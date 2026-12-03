@@ -414,11 +414,15 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addLayout(row)
         self.fs_hint = label("Only while the board is Idle.", "muted")
         lay.addWidget(self.fs_hint)
-        # Tank pressure source: the HTFP PT, or off when the valve board has it.
-        self.tank_pt_check = QtWidgets.QCheckBox("Tank pressure from the HTFP PT")
+        # Whether a tank PT is plugged into the HTFP. Untick it when the HTFP only logs the
+        # load cells (no PT, igniter or valves connected; the valve board has the tank PT).
+        self.tank_pt_check = QtWidgets.QCheckBox("Tank PT connected to the HTFP")
         self.tank_pt_check.setChecked(self.worker.tank_pt if self.worker is not None else True)
-        self.tank_pt_check.setToolTip("Untick when the valve board provides the tank pressure: the board stops "
-                                      "sending its PT stream (applied while the board is Idle).")
+        self.tank_pt_check.setToolTip("Untick when no tank PT is plugged into the HTFP, for example when it only "
+                                      "logs the load cells and the valve board has the tank PT. The board then "
+                                      "stops its PT stream, and the GS and the launch file record the pressure as "
+                                      "disabled at the source, not as a fault. Remembered across restarts; "
+                                      "applied while the board is Idle.")
         self.tank_pt_check.toggled.connect(self._on_tank_pt)
         lay.addWidget(self.tank_pt_check)
         return f

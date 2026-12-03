@@ -13,3 +13,7 @@ compile_commands.json
 
 .DS_Store
 .claude/
+
+# HTFP UI operator settings (per machine)
+ui/UI/htfp_ui_settings.json
+ui/UI/htfp_ui_settings.tmp

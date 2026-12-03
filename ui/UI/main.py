@@ -28,6 +28,7 @@ import htfp_protocol as P
 import rfd_modem
 from calibration import Calibration
 import gs_link
+import ui_settings
 import gs_sd_export
 from thrust_load import ThrustLoad
 from link import LinkDecoder
@@ -38,6 +39,9 @@ UI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = UI_DIR.parents[1]
 DEFAULT_PROFILE = REPO_ROOT / "config" / "rfd-profile.json"
 DATA_DIR = UI_DIR / "Data"
+SETTINGS_PATH = ui_settings.SETTINGS_PATH
+save_setting = ui_settings.save_setting
+tank_pt_connected_at_start = ui_settings.tank_pt_connected_at_start
 
 
 def default_baud(profile_path: Path) -> int:
@@ -139,9 +143,11 @@ class RadioWorker(QtCore.QThread):
         self._inbox.put(("config", int(ad_fs)))
 
     def set_tank_pt(self, enabled: bool) -> None:
-        """Stream the tank PT from the HTFP (True) or turn it off on the board
-        because the valve board provides the tank pressure (False)."""
+        """A tank PT is connected to the HTFP (True): stream it. None connected
+        (False), e.g. the HTFP only logs the load cells while the valve board
+        has the tank PT: the board stops its PT stream. The choice is saved."""
         self._inbox.put(("tank_pt", bool(enabled)))
+        save_setting("tank_pt_connected", bool(enabled))
 
     @property
     def tank_pt(self) -> bool:
@@ -205,8 +211,8 @@ class RadioWorker(QtCore.QThread):
                     if self._gs is not None:
                         self._gs.tank_pressure_disabled = not msg[1]
                     self._tank_pt_sent_at = 0.0
-                    self._log_event("info", "tank_pt", "HTFP" if msg[1] else "off (valve board)")
-                    self.status.emit("Tank pressure: HTFP PT" if msg[1] else "Tank pressure: HTFP PT off (valve board)")
+                    self._log_event("info", "tank_pt", "connected" if msg[1] else "not connected")
+                    self.status.emit("Tank PT: connected to the HTFP" if msg[1] else "Tank PT: not connected to the HTFP")
                 elif kind == "start_logging":
                     self._start_logging(msg[1])
                 elif kind == "stop_logging":
@@ -739,7 +745,7 @@ def main() -> None:
                         help="File with a GS board data upload token, gsu1.… (or HTFP_GS_UPLOAD_TOKEN): "
                              "live ingest, launch clock and the launch-file upload; never logged")
     parser.add_argument("--no-tank-pt", action="store_true",
-                        help="Turn the HTFP tank PT stream off (the valve board provides the tank pressure)")
+                        help="No tank PT is connected to the HTFP: turn its PT stream off (overrides the saved choice)")
     parser.add_argument("--csv", default=str(DATA_DIR / "HTF_Data.csv"), help="Default session CSV filename")
     parser.add_argument("--calibration", default=str(UI_DIR / "loadcell_calibration.json"),
                         help="Calibration JSON")
@@ -766,7 +772,7 @@ def main() -> None:
     worker = RadioWorker(com_port=com_port, calibration_path=Path(args.calibration), baudrate=baud,
                          radio_check=not args.no_radio_check, profile_path=profile_path,
                          sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss,
-                         tank_pt=not args.no_tank_pt, gs_url=args.gs,
+                         tank_pt=tank_pt_connected_at_start(args.no_tank_pt), gs_url=args.gs,
                          gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None,
                          gs_upload_token=gs_link.read_token(args.gs_upload_token_file, "HTFP_GS_UPLOAD_TOKEN")
                          if args.gs else None)
