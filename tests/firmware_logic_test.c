@@ -6,6 +6,7 @@
 
 #include "htfp_logic.h"
 #include "rfd_sik.h"
+#include "host/fake_sik.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -41,6 +42,14 @@ static void test_sequence(void)
   CHECK(s.state == HTFP_STATE_IDLE && s.outputs == HTFP_OUT_TANKS);
   CHECK(htfp_seq_poll(&s, 40000) == 0);
 
+  /* A "now" read just before the fire (same main-loop pass) is not 5 s later. */
+  htfp_seq_init(&s);
+  htfp_seq_command(&s, 'I', 1, 100000);
+  CHECK(htfp_seq_poll(&s, 99999) == 0 && s.state == HTFP_STATE_FIRING && !(s.outputs & HTFP_OUT_PILOT));
+  CHECK(htfp_seq_fire_age(&s, 99999) == 0);
+  CHECK(htfp_seq_poll(&s, 104999) == 0 && htfp_seq_poll(&s, 105000) == HTFP_OUT_PILOT);
+  CHECK(htfp_seq_poll(&s, 106499) == 0 && htfp_seq_poll(&s, 106500) == HTFP_OUT_PILOT);
+
   /* Tick wrap-around. */
   htfp_seq_command(&s, 'I', 1, 0xFFFFF000u);
   CHECK(htfp_seq_poll(&s, 0xFFFFF000u + 5000u) == HTFP_OUT_PILOT);
@@ -66,86 +75,28 @@ static void test_timesync(void)
     htfp_timesync_add(&t, (uint64_t)((int64_t)board + truth), board + 6000);
   CHECK(htfp_timesync_offset(&t, board, &off) && off == truth - 6000);
   CHECK(!htfp_timesync_offset(&t, board + HTFP_SYNC_STALE_US + 1000000, &off));
+  /* A time just before the last sync (a block that began earlier) is fresh. */
+  CHECK(htfp_timesync_offset(&t, board - 1500000, &off) && off == truth - 6000);
 }
 
-/* ---- fake SiK modem ---- */
-typedef struct { const char *name; int reg; int value; } fparam_t;
-typedef struct {
-  uint32_t modem_baud, host_baud;
-  int cmd_mode, plus;
-  char line[64]; size_t line_len;
-  char rx[8192]; size_t rx_head, rx_tail;
-  fparam_t live[16], saved[16]; int nparams;
-  const char *banner;
-  int reject_reg; /* ATS to this register answers ERROR */
-  int writes, saves, resets;
-} fake_t;
-
-static const int sik_speeds[][2] = {{57, 57600}, {115, 115200}, {230, 230400}, {9, 9600}, {19, 19200}, {38, 38400}};
-static uint32_t speed_baud(int code) {
-  for (unsigned i = 0; i < sizeof sik_speeds / sizeof sik_speeds[0]; ++i) if (sik_speeds[i][0] == code) return (uint32_t)sik_speeds[i][1];
-  return 0;
-}
-static void say(fake_t *f, const char *s) { while (*s) f->rx[f->rx_tail++ % sizeof f->rx] = *s++; }
-static fparam_t *fp(fake_t *f, fparam_t *set, const char *name) {
-  for (int i = 0; i < f->nparams; ++i) if (!strcmp(set[i].name, name)) return &set[i];
-  return NULL;
-}
-static void fake_line(fake_t *f, const char *cmd)
-{
-  say(f, cmd); say(f, "\r\n"); /* echo */
-  if (!strcmp(cmd, "ATI")) { say(f, f->banner); say(f, "\r\n"); }
-  else if (!strcmp(cmd, "ATI5")) {
-    for (int i = 0; i < f->nparams; ++i) {
-      char l[64]; snprintf(l, sizeof l, "S%d:%s=%d\r\n", f->live[i].reg, f->live[i].name, f->live[i].value); say(f, l);
-    }
-  } else if (!strncmp(cmd, "ATS", 3)) {
-    int reg, v;
-    if (sscanf(cmd + 3, "%d=%d", &reg, &v) == 2 && reg != f->reject_reg) {
-      for (int i = 0; i < f->nparams; ++i) if (f->live[i].reg == reg) f->live[i].value = v;
-      f->writes++; say(f, "OK\r\n");
-    } else say(f, "ERROR\r\n");
-  } else if (!strcmp(cmd, "AT&W")) { memcpy(f->saved, f->live, sizeof f->live); f->saves++; say(f, "OK\r\n"); }
-  else if (!strcmp(cmd, "ATZ")) {
-    f->resets++; f->cmd_mode = 0; memcpy(f->live, f->saved, sizeof f->live);
-    f->modem_baud = speed_baud(fp(f, f->saved, "SERIAL_SPEED")->value);
-  } else if (!strcmp(cmd, "ATO")) { say(f, "OK\r\n"); f->cmd_mode = 0; }
-  else say(f, "ERROR\r\n");
-}
+/* ---- the shared fake SiK modem behind rfd_io_t ---- */
+typedef struct { fake_sik_t m; uint32_t host_baud; uint64_t now_ns; } fake_t;
 static void fake_write(void *ctx, const uint8_t *d, size_t n)
 {
   fake_t *f = ctx;
-  if (f->host_baud != f->modem_baud) return; /* garbage at the wrong baud */
-  for (size_t i = 0; i < n; ++i) {
-    char c = (char)d[i];
-    if (!f->cmd_mode) {
-      f->plus = c == '+' ? f->plus + 1 : 0;
-      if (f->plus == 3) { f->cmd_mode = 1; f->plus = 0; f->line_len = 0; say(f, "OK\r\n"); }
-      continue;
-    }
-    if (c == '\r') { f->line[f->line_len] = 0; f->line_len = 0; fake_line(f, f->line); }
-    else if (f->line_len + 1 < sizeof f->line) f->line[f->line_len++] = c;
-  }
+  for (size_t i = 0; i < n; ++i) fake_sik_from_host(&f->m, f->host_baud, d[i], f->now_ns += 100000u);
 }
-static int fake_read(void *ctx, uint32_t t) { fake_t *f = ctx; (void)t; return f->rx_head == f->rx_tail ? -1 : (unsigned char)f->rx[f->rx_head++ % sizeof f->rx]; }
+static int fake_read(void *ctx, uint32_t t) { fake_t *f = ctx; (void)t; return fake_sik_pending(&f->m) ? fake_sik_pop(&f->m) : -1; }
 static void fake_baud(void *ctx, uint32_t b) { ((fake_t *)ctx)->host_baud = b; }
-static void fake_delay(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
-static void fake_flush(void *ctx) { fake_t *f = ctx; f->rx_head = f->rx_tail; }
-
+static void fake_delay(void *ctx, uint32_t ms) { ((fake_t *)ctx)->now_ns += (uint64_t)ms * 1000000u; }
+static void fake_flush(void *ctx) { fake_t *f = ctx; f->m.rx_head = f->m.rx_tail; }
 static void fake_init(fake_t *f, uint32_t baud, int serial_code, int air, int netid)
 {
-  memset(f, 0, sizeof *f);
-  f->modem_baud = baud;
-  f->banner = "RFD SiK 3.53 on RFD900x";
-  f->reject_reg = -1;
-  const fparam_t p[] = {{"FORMAT", 0, 25}, {"SERIAL_SPEED", 1, serial_code}, {"AIR_SPEED", 2, air}, {"NETID", 3, netid},
-                        {"TXPOWER", 4, 30}, {"ECC", 5, 1}, {"MAVLINK", 6, 1}, {"MIN_FREQ", 8, 902000},
-                        {"MAX_FREQ", 9, 928000}, {"NUM_CHANNELS", 10, 50}, {"DUTY_CYCLE", 11, 100},
-                        {"LBT_RSSI", 12, 0}, {"RTSCTS", 14, 0}, {"MAX_WINDOW", 15, 131}};
-  f->nparams = (int)(sizeof p / sizeof p[0]);
-  memcpy(f->live, p, sizeof p);
-  memcpy(f->saved, p, sizeof p);
+  fake_sik_init(&f->m, baud, serial_code, air, netid);
+  f->host_baud = 0;
+  f->now_ns = 0;
 }
+#define fp(f, set, name) fake_sik_param(&(f)->m, (f)->m.set, name)
 
 static const rfd_target_t targets[] = {{"SERIAL_SPEED", 115}, {"AIR_SPEED", 250}, {"NETID", 47}, {"ECC", 0},
                                        {"MAVLINK", 0}, {"OPPRESEND", 0}, {"DUTY_CYCLE", 100}, {"LBT_RSSI", 0},
@@ -162,24 +113,24 @@ static void test_sik(void)
   /* Factory modem at 57600: found on the second probe, fixed, moved to 115200. */
   fake_init(&f, 57600, 57, 64, 25);
   CHECK(rfd_sik_check(&io, &profile, &found) == RFD_FIXED);
-  CHECK(found == 57600 && f.host_baud == 115200 && f.modem_baud == 115200);
-  CHECK(f.saves == 1 && f.resets == 1 && !f.cmd_mode);
-  CHECK(fp(&f, f.saved, "AIR_SPEED")->value == 250 && fp(&f, f.saved, "NETID")->value == 47);
-  CHECK(fp(&f, f.saved, "ECC")->value == 0 && fp(&f, f.saved, "TXPOWER")->value == 30); /* report-only untouched */
+  CHECK(found == 57600 && f.host_baud == 115200 && f.m.modem_baud == 115200);
+  CHECK(f.m.saves == 1 && f.m.resets == 1 && !f.m.cmd_mode);
+  CHECK(fp(&f, saved, "AIR_SPEED")->value == 250 && fp(&f, saved, "NETID")->value == 47);
+  CHECK(fp(&f, saved, "ECC")->value == 0 && fp(&f, saved, "TXPOWER")->value == 30); /* report-only untouched */
 
   /* Already configured: no writes. */
-  int writes = f.writes;
+  int writes = f.m.writes;
   CHECK(rfd_sik_check(&io, &profile, &found) == RFD_OK);
-  CHECK(found == 115200 && f.writes == writes && f.saves == 1 && !f.cmd_mode);
+  CHECK(found == 115200 && f.m.writes == writes && f.m.saves == 1 && !f.m.cmd_mode);
 
   /* A register the modem refuses: mismatch, nothing saved. */
   fake_init(&f, 115200, 115, 64, 47);
-  f.reject_reg = 2;
-  CHECK(rfd_sik_check(&io, &profile, NULL) == RFD_MISMATCH && f.saves == 0 && !f.cmd_mode);
+  f.m.reject_reg = 2;
+  CHECK(rfd_sik_check(&io, &profile, NULL) == RFD_MISMATCH && f.m.saves == 0 && !f.m.cmd_mode);
 
   /* Not SiK. */
   fake_init(&f, 115200, 115, 250, 47);
-  f.banner = "RFD ASYNC 4.03 on RFD900X2";
+  f.m.banner = "RFD ASYNC 4.03 on RFD900X2";
   CHECK(rfd_sik_check(&io, &profile, NULL) == RFD_NOT_SIK);
 
   /* Nothing answers. */

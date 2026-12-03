@@ -6,6 +6,8 @@
 #define RFD_MAX_PARAMS 32u
 #define RFD_NAME_LEN 20u
 #define RFD_LINE_LEN 64u
+/* After the first reply line, a listing has ended after this much quiet. */
+#define RFD_QUIET_MS 150u
 
 typedef struct {
   char name[RFD_NAME_LEN];
@@ -109,7 +111,11 @@ static void read_params(const rfd_io_t *io, const rfd_profile_t *p)
   g_param_count = 0;
   io->flush_rx(io->ctx);
   put_str(io, "ATI5\r");
-  while (read_line(io, line, sizeof line, p->reply_ms) >= 0) parse_param(line);
+  uint32_t wait = p->reply_ms;
+  while (read_line(io, line, sizeof line, wait) >= 0) {
+    parse_param(line);
+    wait = RFD_QUIET_MS;
+  }
 }
 
 static const rfd_param_t *find_param(const char *name)
@@ -125,8 +131,11 @@ static bool banner_is_sik(const rfd_io_t *io, const rfd_profile_t *p)
   bool sik = false;
   io->flush_rx(io->ctx);
   put_str(io, "ATI\r");
-  while (read_line(io, line, sizeof line, p->reply_ms) >= 0)
+  uint32_t wait = p->reply_ms;
+  while (read_line(io, line, sizeof line, wait) >= 0) {
     if (strstr(line, "SiK")) sik = true;
+    wait = RFD_QUIET_MS;
+  }
   return sik;
 }
 

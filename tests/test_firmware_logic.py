@@ -18,7 +18,7 @@ class FirmwareLogic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "logic"
             subprocess.run([cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                            "-fsanitize=address,undefined", "-I", str(ROOT / "firmware/Core/Inc"),
+                            "-fsanitize=address,undefined", "-I", str(ROOT / "firmware/Core/Inc"), "-I", str(ROOT / "tests"),
                             str(ROOT / "tests/firmware_logic_test.c"), str(src / "htfp_logic.c"),
                             str(src / "rfd_sik.c"), "-o", str(exe)], check=True)
             out = subprocess.run([str(exe)], capture_output=True, text=True)

@@ -6,6 +6,11 @@
 
 extern UART_HandleTypeDef huart1;
 
+/* A DMA address register value (the host test HAL keeps full pointers). */
+#ifndef HTFP_DMA_ADDR
+#define HTFP_DMA_ADDR(p) ((uint32_t)(uintptr_t)(p))
+#endif
+
 /* ---- microsecond clock ---- */
 static uint64_t g_cycles;
 static uint32_t g_last_cyccnt;
@@ -60,8 +65,8 @@ static void tx_kick(void)
     g_tx_inflight = n;
     DMA1_Channel4->CCR &= ~DMA_CCR_EN;
     DMA1->IFCR = DMA_IFCR_CGIF4;
-    DMA1_Channel4->CPAR = (uint32_t)&USART1->DR;
-    DMA1_Channel4->CMAR = (uint32_t)&g_tx[tail];
+    DMA1_Channel4->CPAR = HTFP_DMA_ADDR(&USART1->DR);
+    DMA1_Channel4->CMAR = HTFP_DMA_ADDR(&g_tx[tail]);
     DMA1_Channel4->CNDTR = n;
     DMA1_Channel4->CCR = DMA_CCR_MINC | DMA_CCR_DIR | DMA_CCR_TCIE | DMA_CCR_TEIE | DMA_CCR_EN;
   }

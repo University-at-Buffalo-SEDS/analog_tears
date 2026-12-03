@@ -23,9 +23,11 @@ so regenerating from CubeMX keeps them:
 ## Boot
 
 1. Outputs off.
-2. SiK radio check (`HTFP_RADIO_CHECK`, default on): about 3 s with a radio
-   that is already set up, ~6 s when it has to be fixed, up to ~10 s when no
-   radio answers. The result is in every STATUS and HELLO.
+2. SiK radio check (`HTFP_RADIO_CHECK`, default on). In the board simulation
+   boot (check plus AD7193 start) takes 4.3 s with a radio already set up and
+   10.3 s for a factory radio at 57600 that has to be fixed; with no radio
+   answering it gives up after about 10 s. The result is in every STATUS and
+   HELLO.
 3. ADC calibration, AD7193 start (FS `HTFP_AD7193_DEFAULT_FS`, default 2).
 
 ## Timing and safety
@@ -43,3 +45,30 @@ so regenerating from CubeMX keeps them:
 
 Release about 29.5 KB flash / 13.4 KB static RAM; Debug about 57 KB flash
 (89 %), so new features should be measured against the Debug build.
+
+## Testing without hardware
+
+`python3 -m unittest discover -s tests` from the repository root runs three
+levels, all on the host (no ST-Link, no Renode). The firmware has no dynamic
+allocation, so host runs exercise the same code paths and buffers as the
+board.
+
+- `test_htfp_protocol.py`: the C encoder against the UI's Python decoder.
+- `test_firmware_logic.py`: the firing sequence, time sync and the SiK check
+  (against `tests/host/fake_sik.h`), with ASan/UBSan.
+- `test_board_sim.py`: the whole firmware (`htfp_app.c`, `htfp_board.c`,
+  `ad7193.c`, codec, logic, SiK check) built against `tests/host/stm32f1xx_hal.h`
+  and run by `tests/host/board_sim.c` in simulated time, with an SPI-level
+  AD7193 model (continuous read, single conversions, temperature sensor,
+  reset, FS timing, DOUT/RDY edges), ADC1 scan DMA, USART1 RX interrupts and
+  DMA TX at the baud rate, and a factory SiK modem. A 36 s scenario (time
+  sync, commands, a bad-CRC "fire" in garbage, FS change, a fire, a refused
+  FS change while firing, an unknown command, an AD7193 stall, a second fire
+  and abort) is decoded with the UI's decoder and checked: every streamed
+  conversion arrives exactly, timestamps within 4 ms, the pins follow the
+  5 s / 1.5 s / 10 s sequence to 2 ms, the time-sync offset to 2 µs of the
+  best path, temperatures, VDDA, battery, throughput and recovery.
+
+What the host runs do not prove: real interrupt latencies, the AD7193's analog
+behaviour, the RFD900's real timing and the electrical outputs; check those on
+the bench once an ST-Link is free.

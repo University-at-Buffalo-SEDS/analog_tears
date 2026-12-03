@@ -187,7 +187,7 @@ static void ad_read_temperature(void)
       ok = HAL_SPI_TransmitReceive(&hspi1, tx, rx, 5, 10) == HAL_OK;
       code = ((uint32_t)rx[1] << 16) | ((uint32_t)rx[2] << 8) | rx[3];
     }
-    HAL_GPIO_WritePin(ADC_CS_GPIO_Port, ADC_CS_Pin, GPIO_PIN_SET);
+    /* CS stays low: the driver never raises it (continuous read needs that). */
   }
   /* Restore the load-cell configuration and continuous read. */
   ok = ok && AD7193_WriteReg(&g_ad, AD7193_CONFIG_REG_ADDR, ad_config_word()) == HAL_OK &&
@@ -450,9 +450,10 @@ void htfp_app_init(void)
 
 void htfp_app_poll(void)
 {
-  const uint32_t now = HAL_GetTick();
-
   rx_poll();
+  /* Read the tick after the commands: a fire stamps its own tick, and the
+   * sequence must never see a "now" older than that. */
+  const uint32_t now = HAL_GetTick();
 
   const uint8_t changed = htfp_seq_poll(&g_seq, now);
   if (changed) {
@@ -468,7 +469,8 @@ void htfp_app_poll(void)
   if (g_block.n && htfp_now_us() - g_block.t_first_us >= BLOCK_MAX_AGE_US) block_flush();
 
   /* No conversions: restart the AD7193, never while the sequence runs. */
-  if (now - g_last_drdy_ms > AD_WATCHDOG_MS && now - g_last_restart_ms > AD_RESTART_BACKOFF_MS &&
+  if ((int32_t)(now - g_last_drdy_ms) > (int32_t)AD_WATCHDOG_MS &&
+      (int32_t)(now - g_last_restart_ms) > (int32_t)AD_RESTART_BACKOFF_MS &&
       g_seq.state == HTFP_STATE_IDLE)
     ad_restart();
 

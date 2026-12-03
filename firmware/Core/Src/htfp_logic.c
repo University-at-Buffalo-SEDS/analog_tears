@@ -18,13 +18,19 @@ void htfp_timesync_add(htfp_timesync_t *t, uint64_t utc_us, uint64_t rx_us)
 
 bool htfp_timesync_offset(const htfp_timesync_t *t, uint64_t now_us, int64_t *offset_us)
 {
-  if (t->count == 0 || now_us - t->last_rx_us > HTFP_SYNC_STALE_US) return false;
+  if (t->count == 0) return false;
+  /* now_us may precede the last sync (a block that began before it). */
+  if (now_us > t->last_rx_us && now_us - t->last_rx_us > HTFP_SYNC_STALE_US) return false;
   int64_t best = t->sample[0];
   for (uint8_t i = 1; i < t->count; ++i)
     if (t->sample[i] > best) best = t->sample[i];
   *offset_us = best;
   return true;
 }
+
+/* Signed elapsed ms: a "now" read before the step began counts as not yet
+ * (an unsigned difference would wrap to ~49 days and fire the next step). */
+static inline int32_t elapsed(uint32_t now_ms, uint32_t since_ms) { return (int32_t)(now_ms - since_ms); }
 
 void htfp_seq_init(htfp_seq_t *s)
 {
@@ -72,7 +78,7 @@ uint8_t htfp_seq_poll(htfp_seq_t *s, uint32_t now_ms)
 {
   switch (s->state) {
   case HTFP_STATE_FIRING:
-    if (now_ms - s->fire_ms >= HTFP_PILOT_DELAY_MS) {
+    if (elapsed(now_ms, s->fire_ms) >= (int32_t)HTFP_PILOT_DELAY_MS) {
       s->outputs |= HTFP_OUT_PILOT;
       s->state = HTFP_STATE_PILOT_OPEN;
       s->step_ms = now_ms;
@@ -80,7 +86,7 @@ uint8_t htfp_seq_poll(htfp_seq_t *s, uint32_t now_ms)
     }
     break;
   case HTFP_STATE_PILOT_OPEN:
-    if (now_ms - s->step_ms >= HTFP_PILOT_ON_MS) {
+    if (elapsed(now_ms, s->step_ms) >= (int32_t)HTFP_PILOT_ON_MS) {
       s->outputs &= (uint8_t)~HTFP_OUT_PILOT;
       s->state = HTFP_STATE_PILOT_CLOSED;
       s->step_ms = now_ms;
@@ -88,7 +94,7 @@ uint8_t htfp_seq_poll(htfp_seq_t *s, uint32_t now_ms)
     }
     break;
   case HTFP_STATE_PILOT_CLOSED:
-    if (now_ms - s->fire_ms > HTFP_IGNITER_OFF_MS) {
+    if (elapsed(now_ms, s->fire_ms) > (int32_t)HTFP_IGNITER_OFF_MS) {
       s->outputs &= (uint8_t)~HTFP_OUT_IGNITER;
       s->state = HTFP_STATE_COMPLETE;
       s->step_ms = now_ms;
@@ -96,7 +102,7 @@ uint8_t htfp_seq_poll(htfp_seq_t *s, uint32_t now_ms)
     }
     break;
   case HTFP_STATE_COMPLETE:
-    if (now_ms - s->step_ms >= HTFP_COMPLETE_HOLD_MS) s->state = HTFP_STATE_IDLE;
+    if (elapsed(now_ms, s->step_ms) >= (int32_t)HTFP_COMPLETE_HOLD_MS) s->state = HTFP_STATE_IDLE;
     break;
   case HTFP_STATE_IDLE:
   default:
@@ -107,5 +113,6 @@ uint8_t htfp_seq_poll(htfp_seq_t *s, uint32_t now_ms)
 
 uint32_t htfp_seq_fire_age(const htfp_seq_t *s, uint32_t now_ms)
 {
-  return s->state == HTFP_STATE_IDLE ? 0u : now_ms - s->fire_ms;
+  if (s->state == HTFP_STATE_IDLE || elapsed(now_ms, s->fire_ms) < 0) return 0u;
+  return now_ms - s->fire_ms;
 }
