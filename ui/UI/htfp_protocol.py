@@ -30,6 +30,8 @@ RICE_ESCAPE_Q = 16
 BLOCK_FLAG_AD_ERROR = 0x01
 BLOCK_FLAG_DROPPED = 0x02
 BLOCK_FLAG_TIME_SYNC = 0x04
+BLOCK_FLAG_NO_PRESSURE = 0x08  # tank PT turned off: no pressure stream
+CFG_NO_PRESSURE = 0x01
 
 STATE_NAMES = {0: "Idle", 1: "Firing", 2: "Pilot open", 3: "Pilot closed", 4: "Complete"}
 RADIO_RESULTS = {0: "not run", 1: "ok", 2: "fixed", 3: "no modem", 4: "not SiK", 5: "mismatch"}
@@ -175,7 +177,8 @@ def decode_block(payload: bytes) -> DataBlock:
         if idx:
             for i, v in zip(idx, _get_stream(r, len(idx), AD_WIDTH)):
                 code[i] = v
-    iadc = _get_stream(r, n, IADC_WIDTH)
+    # With the tank PT off the block has no pressure stream: iadc is None per sample.
+    iadc = [None] * n if flags & BLOCK_FLAG_NO_PRESSURE else _get_stream(r, n, IADC_WIDTH)
     return DataBlock(seq, t_first, span, flags, fs, channel, code, iadc)
 
 
@@ -203,6 +206,11 @@ class Status:
     ad_fs: int
     radio_result: int
     ad_restarts: int
+    config_flags: int = 0
+
+    @property
+    def pressure_off(self) -> bool:
+        return bool(self.config_flags & CFG_NO_PRESSURE)
 
     @property
     def state_name(self) -> str:
@@ -228,7 +236,8 @@ def decode_status(payload: bytes) -> Status:
         sync_age_ms=f[6], fire_ms=f[7], battery_v=f[8] / 1000.0, mcu_temp_c=temp(f[9]),
         adc_temp_c=temp(f[10]), vdda_v=f[11] / 1000.0, blocks_sent=f[12], blocks_dropped=f[13],
         tx_bytes=f[14], rx_frames=f[15], rx_rejected=f[16], commands=f[17], ad_errors=f[18],
-        ad_fs=f[19], radio_result=f[20], ad_restarts=f[21])
+        ad_fs=f[19], radio_result=f[20], ad_restarts=f[21],
+        config_flags=payload[60] if len(payload) > 60 else 0)
 
 
 @dataclass
@@ -273,7 +282,12 @@ def encode_time_sync(utc_us: int) -> bytes:
     return frame(T_TIME_SYNC, struct.pack("<Q", utc_us))
 
 
-def encode_config(ad_fs: int) -> bytes:
-    if not 1 <= ad_fs <= 1023:
-        raise ValueError("AD7193 FS must be 1..1023")
-    return frame(T_CONFIG, struct.pack("<H", ad_fs))
+def encode_config(ad_fs: int, pressure_off: bool | None = None) -> bytes:
+    """ad_fs 1..1023, or 0 to keep the board's FS; pressure_off None leaves
+    the tank PT stream as it is."""
+    if not 0 <= ad_fs <= 1023:
+        raise ValueError("AD7193 FS must be 1..1023 (0 keeps it)")
+    payload = struct.pack("<H", ad_fs)
+    if pressure_off is not None:
+        payload += bytes([CFG_NO_PRESSURE if pressure_off else 0])
+    return frame(T_CONFIG, payload)

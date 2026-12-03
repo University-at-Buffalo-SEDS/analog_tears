@@ -61,7 +61,7 @@ class RowBuilder:
         return ",".join((
             utc_iso(s.utc_us), f"{s.utc_us / 1e6:.6f}", "1" if s.synced else "0", str(s.board_us),
             str(s.block_seq), str(s.channel), _f(self.ch0_v, ".9e"), _f(self.ch1_v, ".9e"),
-            _f(kg1000, ".4f"), _f(kg50, ".4f"), _f(load_kg, ".4f"), str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
+            _f(kg1000, ".4f"), _f(kg50, ".4f"), _f(load_kg, ".4f"), "" if s.iadc is None else str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
         )) + "\n"
 
 
@@ -311,6 +311,9 @@ class LaunchRecorder:
         self._state = 0
         self.close_reason = ""
         self._closed_at: Optional[float] = None
+        # GS launch window (host-clock UTC): the file stays open until this.
+        self._gs_until_utc: Optional[float] = None
+        self._gs_t0_utc: Optional[float] = None
 
     # -- inputs --
     def add_lines(self, items: list[tuple[int, str]]) -> None:
@@ -328,10 +331,12 @@ class LaunchRecorder:
             self._write("".join(line for _, line in items), len(items))
 
     def on_state(self, state: int) -> None:
-        self._state = int(state)
+        prev, self._state = self._state, int(state)
         if self.phase == ARMED and self._state in (1, 2, 3):
             self.trigger(f"board state {self._state}")
-        elif self.phase == OPEN and self._state in (0, 4):
+        elif self.phase == OPEN and self._state in (0, 4) and (prev in (1, 2, 3) or self._gs_until_utc is None):
+            # A local sequence ended (a GS-opened file with an idle board
+            # stays open until the GS window ends instead).
             self.phase = DRAINING
             self._drain_from = self._clock()
         elif self.phase == DRAINING and self._state in (1, 2, 3):
@@ -339,6 +344,27 @@ class LaunchRecorder:
             self._drain_from = None
         elif self.phase == CLOSED and self._state == 0:
             self.phase = ARMED
+
+    def gs_clock(self, t0_utc: Optional[float]) -> None:
+        """The GS launch clock: T0 (host UTC s) or None when it is idle. The
+        file opens from T0 - PRE_ROLL_S and stays open to T0 + POST_S, the
+        DAQ's launch-file window."""
+        now = self._utc_now()
+        if t0_utc is None:
+            if (self._gs_t0_utc is not None and self._gs_t0_utc > now and self._file is not None
+                    and self._state in (0, 4)):
+                self._close("GS countdown cancelled")
+            self._gs_t0_utc = None
+            return
+        self._gs_t0_utc = t0_utc
+        if now < t0_utc - self.PRE_ROLL_S or now > t0_utc + self.POST_S:
+            return
+        self._gs_until_utc = max(self._gs_until_utc or 0.0, t0_utc + self.POST_S)
+        if self.phase in (ARMED, DRAINING):
+            self.trigger("GS launch")
+        elif self.phase == CLOSED and self._file is None:
+            self.phase = ARMED
+            self.trigger("GS launch")
 
     def trigger(self, reason: str) -> None:
         if self.phase == ARMED:
@@ -351,8 +377,14 @@ class LaunchRecorder:
         if self._file is None:
             return
         now = self._clock()
-        if self.phase == DRAINING and self._drain_from is not None and now - self._drain_from >= self.POST_S:
+        gs_open = self._gs_until_utc is not None and self._utc_now() < self._gs_until_utc
+        if (self.phase == DRAINING and self._drain_from is not None and now - self._drain_from >= self.POST_S
+                and not gs_open):
             self._close("window ended")
+            return
+        if (self.phase == OPEN and self._gs_until_utc is not None and not gs_open
+                and self._state in (0, 4) and self._drain_from is None):
+            self._close("GS launch window ended")
             return
         if now - self._opened_at >= self.CAP_S:
             self._close("120 s cap")
@@ -434,6 +466,7 @@ class LaunchRecorder:
         except Exception:
             self.errors += 1
         self._file = None
+        self._gs_until_utc = None
         self.last_closed = self.path.name if self.path else None
         self.close_reason = reason
         self._closed_at = self._clock()

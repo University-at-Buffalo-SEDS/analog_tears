@@ -465,11 +465,12 @@ static void ui_command(uint8_t seq, char cmd, int on)
   ui_send_frame(HTFP_T_COMMAND, p, 3, 8000000u);
 }
 
-static void ui_config(uint16_t fs)
+static void ui_config(uint16_t fs, int pressure_flag) /* flag -1: not sent */
 {
-  uint8_t p[2];
+  uint8_t p[3];
   htfp_put16(p, fs);
-  ui_send_frame(HTFP_T_CONFIG, p, 2, 8000000u);
+  p[2] = (uint8_t)(pressure_flag > 0 ? 1 : 0);
+  ui_send_frame(HTFP_T_CONFIG, p, pressure_flag < 0 ? 2u : 3u, 8000000u);
 }
 
 int main(void)
@@ -504,17 +505,19 @@ int main(void)
       to_board(junk, sizeof junk, g_ns + 5000000u); /* includes a COMMAND I with a bad CRC */
       stage++;
     }
-    else if (stage == 2 && t >= 5.0) { ui_config(1); stage++; }
+    else if (stage == 2 && t >= 5.0) { ui_config(1, -1); stage++; }
     else if (stage == 3 && t >= 9.0) { ui_command(2, 'I', 1); stage++; }
-    else if (stage == 4 && t >= 10.0) { ui_config(3); stage++; } /* refused: firing */
+    else if (stage == 4 && t >= 10.0) { ui_config(3, 1); stage++; } /* refused: firing */
     else if (stage == 5 && t >= 11.0) { ui_command(3, 'X', 1); stage++; } /* unknown command */
-    else if (stage == 6 && t >= 24.0) {
+    else if (stage == 6 && t >= 22.0) { ui_config(0, 1); stage++; } /* tank PT off (valve board has it) */
+    else if (stage == 7 && t >= 24.0) {
       ad.stall_from_ns = g_ns;
       ad.stall_to_ns = g_ns + 600000000u; /* AD7193 stops converting for 0.6 s */
       stage++;
     }
-    else if (stage == 7 && t >= 31.0) { ui_command(4, 'I', 1); stage++; } /* fire again ... */
-    else if (stage == 8 && t >= 33.0) { ui_command(5, 'I', 0); stage++; } /* ... and abort */
+    else if (stage == 8 && t >= 29.0) { ui_config(0, 0); stage++; } /* tank PT back on */
+    else if (stage == 9 && t >= 31.0) { ui_command(4, 'I', 1); stage++; } /* fire again ... */
+    else if (stage == 10 && t >= 33.0) { ui_command(5, 'I', 0); stage++; } /* ... and abort */
   }
 
   printf("{\"boot_done_s\":%.6f,\"end_s\":%.6f,\"utc_k\":%lld,", boot_done_s, now_s(), (long long)UTC_K);

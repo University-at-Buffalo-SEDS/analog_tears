@@ -80,7 +80,7 @@ ms with SiK), which is the "basic" level wanted here.
 | 2 | u64 | `board_us` of the first conversion |
 | 10 | u32 | µs from the first to the last conversion |
 | 14 | u8 | n, conversions in the block (1..48) |
-| 15 | u8 | flags: 1 AD7193 error status seen, 2 blocks were dropped before this one, 4 time sync valid |
+| 15 | u8 | flags: 1 AD7193 error status seen, 2 blocks were dropped before this one, 4 time sync valid, 8 no pressure stream (tank PT turned off) |
 | 16 | u16 | AD7193 FS (filter word; output rate depends on it) |
 | 18 | ... | bitstream |
 
@@ -90,8 +90,9 @@ The bitstream is MSB-first and padded with zeros to a whole byte:
    (0 = CH0, 1 = CH1).
 2. For each AD7193 channel 0..3 that appears, in channel order: a **stream** of
    that channel's raw 24-bit codes, in conversion order (width 24).
-3. A stream of the STM32 ADC pressure reading taken at each conversion
-   (n values, width 12).
+3. Unless flag 8 is set: a stream of the STM32 ADC pressure reading taken at
+   each conversion (n values, width 12). The UI turns the tank PT off (CONFIG)
+   when the valve board provides the tank pressure.
 
 A stream of m values of width w:
 
@@ -110,7 +111,7 @@ Raw code to volts at the ADC pins, as the old firmware did (bipolar, gain 128,
 3.3 V reference, sign inverted for the bridge wiring):
 `volts = −((code / 2^23) − 1) × 3.3 / 128`.
 
-## STATUS (0x02), 5 Hz
+## STATUS (0x02), 5 Hz, 61 bytes
 
 | off | type | field |
 |---|---|---|
@@ -136,6 +137,7 @@ Raw code to volts at the ADC pins, as the old firmware did (bipolar, gain 128,
 | 56 | u16 | AD7193 FS |
 | 58 | u8 | radio check result: 0 not run, 1 ok, 2 fixed, 3 no modem, 4 not SiK, 5 mismatch |
 | 59 | u8 | AD7193 restarts (watchdog) |
+| 60 | u8 | configuration flags: 1 tank pressure stream off |
 
 ## ACK (0x03)
 
@@ -179,7 +181,11 @@ changes the pilot or igniter by itself.
 
 | off | type | field |
 |---|---|---|
-| 0 | u16 | AD7193 FS (1..1023; lower is faster and noisier). Refused while firing. |
+| 0 | u16 | AD7193 FS (1..1023; lower is faster and noisier; 0 keeps the current FS) |
+| 2 | u8 | optional flags: 1 tank pressure stream off (absent: unchanged) |
+
+Refused while the firing sequence runs. Changing FS restarts the AD7193
+(about 0.9 s without samples); changing only the flags does not.
 
 ## Throughput
 

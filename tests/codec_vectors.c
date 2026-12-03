@@ -86,6 +86,8 @@ int main(void)
   fill(&b, 30, 0x800000u, 0x800000u, 0, 0, 1234, 0);
   for (unsigned i = 0; i < 30; ++i) b.channel[i] = (uint8_t)(i % 3u == 0 ? 2 : (i % 3u == 1 ? 0 : 3));
   b.seq = 5; emit(&b, "mixed_channels_constant", 0);
+  fill(&b, 48, 0x800000u + 1200u, 0x800000u - 4000u, 150, 0, 2048, 3);
+  b.seq = 6; b.flags = HTFP_BLOCK_FLAG_NO_PRESSURE; emit(&b, "no_pressure", 0);
   for (int k = 0; k < 20; ++k) {
     char name[24];
     fill(&b, 1u + rnd() % 48u, rnd() & 0xFFFFFFu, rnd() & 0xFFFFFFu, (int32_t)(rnd() % 200000u),

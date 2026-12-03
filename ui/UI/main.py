@@ -26,6 +26,7 @@ from PyQt6 import QtCore, QtWidgets
 import htfp_protocol as P
 import rfd_modem
 from calibration import Calibration, kg1000_with_kg50_unloading
+import gs_link
 from link import LinkDecoder
 from radio import Radio, is_sim_port
 from recording import CSV_HEADER_LINE, CsvSpooler, LaunchRecorder, RowBuilder
@@ -47,6 +48,7 @@ class RadioWorker(QtCore.QThread):
     samples = QtCore.pyqtSignal(object)        # dict of lists, ~20 per second
     link_stats = QtCore.pyqtSignal(object)     # dict, 4 per second
     board_status = QtCore.pyqtSignal(object)   # htfp_protocol.Status
+    gs_status = QtCore.pyqtSignal(dict)        # ground-station link: {"ok", "label", "kind", "t0_utc_s"}
     hello = QtCore.pyqtSignal(object)          # htfp_protocol.Hello
     ack = QtCore.pyqtSignal(object)            # dict
     radio_check = QtCore.pyqtSignal(object)    # dict
@@ -65,7 +67,8 @@ class RadioWorker(QtCore.QThread):
     def __init__(self, *, com_port: str, calibration_path: Path, baudrate: int = 115200,
                  radio_check: bool = True, profile_path: Path = DEFAULT_PROFILE,
                  sim_rate_hz: Optional[float] = None, sim_loss: float = 0.0,
-                 data_dir: Path = DATA_DIR, parent=None):
+                 data_dir: Path = DATA_DIR, tank_pt: bool = True,
+                 gs_url: Optional[str] = None, gs_token: Optional[str] = None, parent=None):
         super().__init__(parent)
         self._com_port = com_port
         self._baudrate = int(baudrate)
@@ -81,6 +84,15 @@ class RadioWorker(QtCore.QThread):
         self._rows = RowBuilder()
         self._state = 0
         self._outputs = 0
+        # Tank PT stream wanted from the board (off when the valve board has the PT).
+        self._tank_pt = bool(tank_pt)
+        self._tank_pt_sent_at = 0.0
+        # Ground station: follow its launch clock (gs_link.py).
+        self._gs_clock = None
+        if gs_url:
+            from gs_link import GsLaunchClock
+            self._gs_clock = GsLaunchClock(gs_url, gs_token,
+                                           lambda clock, st: self._inbox.put(("gs_clock", clock, st)))
         # commands
         self._seq = 0
         self._pending: dict[int, tuple[str, bool, float]] = {}
@@ -112,6 +124,15 @@ class RadioWorker(QtCore.QThread):
 
     def send_config(self, ad_fs: int) -> None:
         self._inbox.put(("config", int(ad_fs)))
+
+    def set_tank_pt(self, enabled: bool) -> None:
+        """Stream the tank PT from the HTFP (True) or turn it off on the board
+        because the valve board provides the tank pressure (False)."""
+        self._inbox.put(("tank_pt", bool(enabled)))
+
+    @property
+    def tank_pt(self) -> bool:
+        return self._tank_pt
 
     @QtCore.pyqtSlot(str)
     def start_logging(self, filename: str) -> None:
@@ -156,6 +177,15 @@ class RadioWorker(QtCore.QThread):
                     self._send_command(msg[1], msg[2])
                 elif kind == "config":
                     self._send_config(msg[1])
+                elif kind == "gs_clock":
+                    clock, st = msg[1], msg[2]
+                    self.launch.gs_clock(clock.t0_utc_s)
+                    self.gs_status.emit({**st, "kind": clock.kind, "t0_utc_s": clock.t0_utc_s})
+                elif kind == "tank_pt":
+                    self._tank_pt = msg[1]
+                    self._tank_pt_sent_at = 0.0
+                    self._log_event("info", "tank_pt", "HTFP" if msg[1] else "off (valve board)")
+                    self.status.emit("Tank pressure: HTFP PT" if msg[1] else "Tank pressure: HTFP PT off (valve board)")
                 elif kind == "start_logging":
                     self._start_logging(msg[1])
                 elif kind == "stop_logging":
@@ -207,6 +237,18 @@ class RadioWorker(QtCore.QThread):
         self.radio.write(P.encode_config(ad_fs))
         self._log_event("info", "config_sent", f"AD7193 FS {ad_fs}")
         self.status.emit(f"CONFIG sent: AD7193 FS {ad_fs}")
+
+    def _reconcile_tank_pt(self, st) -> None:
+        """Keep the board's tank PT stream as the operator set it (also after a
+        board restart). CONFIG with FS 0 changes only the flag (no AD7193
+        restart); the board accepts it only while Idle."""
+        if st.pressure_off == (not self._tank_pt) or st.state != 0:
+            return
+        now = time.monotonic()
+        if now - self._tank_pt_sent_at < 1.0:
+            return
+        self._tank_pt_sent_at = now
+        self.radio.write(P.encode_config(0, pressure_off=not self._tank_pt))
 
     def _expire_acks(self, now: float) -> None:
         for seq, (cmd, on, deadline) in list(self._pending.items()):
@@ -274,6 +316,8 @@ class RadioWorker(QtCore.QThread):
     def run(self) -> None:
         self._spooler.start()
         self._reload_calibration()
+        if self._gs_clock is not None:
+            self._gs_clock.start()
         connected = False
         last_status_msg = ""
         last_sync = 0.0
@@ -323,6 +367,7 @@ class RadioWorker(QtCore.QThread):
                             st = ev.value
                             self._state, self._outputs = st.state, st.outputs
                             self.launch.on_state(st.state)
+                            self._reconcile_tank_pt(st)
                             self.board_status.emit(st)
                         elif ev.kind == "ack":
                             self._handle_ack(ev.value)
@@ -357,6 +402,8 @@ class RadioWorker(QtCore.QThread):
                     self.recording.emit(self._recording_snapshot())
                     last_stats = now
         finally:
+            if self._gs_clock is not None:
+                self._gs_clock.stop()
             try:
                 self._stop_logging(quiet=True)
             except Exception:
@@ -405,7 +452,7 @@ class RadioWorker(QtCore.QThread):
             kg1000 = cal.ch1(ch1_v) if ch1_v is not None else float("nan")
             kg50 = cal.ch0(ch0_v) if ch0_v is not None else float("nan")
             load = kg1000_with_kg50_unloading(kg1000, kg50)
-            psi = cal.iadc(s.iadc)
+            psi = cal.iadc(s.iadc) if s.iadc is not None else float("nan")
             line = rows.line(s, load, psi, state, outputs, kg1000, kg50)
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
@@ -416,7 +463,7 @@ class RadioWorker(QtCore.QThread):
             batch["board_us"].append(s.board_us)
             batch["channel"].append(s.channel)
             batch["volts"].append(s.volts)
-            batch["iadc"].append(s.iadc)
+            batch["iadc"].append(float("nan") if s.iadc is None else s.iadc)
             batch["ch1_v"].append(float("nan") if ch1_v is None else ch1_v)
             batch["ch0_v"].append(float("nan") if ch0_v is None else ch0_v)
             batch["load_kg"].append(load)
@@ -583,6 +630,12 @@ def main() -> None:
     parser.add_argument("--baud", type=int, default=None,
                         help="Serial baud (default: the radio profile's serial_baud, 115200)")
     parser.add_argument("--no-radio-check", action="store_true", help="Do not check/configure the local radio")
+    parser.add_argument("--gs", default=os.environ.get("HTFP_GS_URL"),
+                        help="Ground station URL (e.g. http://gs.local:3000): its launch clock opens the launch file")
+    parser.add_argument("--gs-token-file", default=None,
+                        help="File holding the GS bearer token (or set HTFP_GS_TOKEN); never logged")
+    parser.add_argument("--no-tank-pt", action="store_true",
+                        help="Turn the HTFP tank PT stream off (the valve board provides the tank pressure)")
     parser.add_argument("--csv", default=str(DATA_DIR / "HTF_Data.csv"), help="Default session CSV filename")
     parser.add_argument("--calibration", default=str(UI_DIR / "loadcell_calibration.json"),
                         help="Calibration JSON")
@@ -608,7 +661,9 @@ def main() -> None:
 
     worker = RadioWorker(com_port=com_port, calibration_path=Path(args.calibration), baudrate=baud,
                          radio_check=not args.no_radio_check, profile_path=profile_path,
-                         sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss)
+                         sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss,
+                         tank_pt=not args.no_tank_pt, gs_url=args.gs,
+                         gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None)
     win = MainWindow(worker=worker, port_label="SIM" if is_sim_port(com_port) else com_port)
     win.set_filename(args.csv)
     win.set_calibration_filename(str(Path(args.calibration)))

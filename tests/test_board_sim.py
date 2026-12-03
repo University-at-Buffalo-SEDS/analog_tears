@@ -104,8 +104,24 @@ class BoardSimulation(unittest.TestCase):
             return 1500 + (int(t * 20.0) % 7) * 37
         truth = self.sim["conversions"]
         values = [v for b in self.blocks for v in b.iadc]
-        ok = sum(v in (at(c[1]), at(c[1] - 0.001), at(c[0])) for v, c in zip(values, truth))
-        self.assertGreater(ok / len(values), 0.995)
+        pairs = [(v, c) for v, c in zip(values, truth) if v is not None]
+        ok = sum(v in (at(c[1]), at(c[1] - 0.001), at(c[0])) for v, c in pairs)
+        self.assertGreater(ok / len(pairs), 0.995)
+
+    def test_tank_pt_stream_can_be_turned_off_and_on(self):
+        def rel(b):
+            return b.t_first_us / 1e6 - self.t0
+        off = [b for b in self.blocks if 22.3 < rel(b) < 28.9]
+        on = [b for b in self.blocks if rel(b) < 21.9 or rel(b) > 29.3]
+        self.assertTrue(off and all(b.flags & P.BLOCK_FLAG_NO_PRESSURE and b.iadc == [None] * b.n for b in off))
+        self.assertTrue(all(not b.flags & P.BLOCK_FLAG_NO_PRESSURE for b in on))
+        st = [(s.board_us / 1e6 - self.t0, s.pressure_off) for s in self.status]
+        self.assertTrue(all(p for t, p in st if 22.3 < t < 28.9))
+        self.assertTrue(all(not p for t, p in st if t < 21.9 or t > 29.3))
+        # Only the flag changed: FS stayed 1, no AD7193 restart beyond the stall's.
+        self.assertTrue(all(b.ad_fs == 1 for b in off))
+        # The CONFIG with FS 3 + pressure off while firing was refused entirely.
+        self.assertTrue(all(not p for t, p in st if 9.0 < t < 21.9))
 
     def test_fs_change_applies_when_idle_and_doubles_the_rate(self):
         fs = [(b.t_first_us / 1e6 - self.t0, b.ad_fs) for b in self.blocks]

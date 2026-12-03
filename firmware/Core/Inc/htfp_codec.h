@@ -35,6 +35,7 @@ enum {
 #define HTFP_BLOCK_FLAG_AD_ERROR 0x01u
 #define HTFP_BLOCK_FLAG_DROPPED 0x02u
 #define HTFP_BLOCK_FLAG_TIME_SYNC 0x04u
+#define HTFP_BLOCK_FLAG_NO_PRESSURE 0x08u /* the pressure stream is left out */
 
 uint16_t htfp_crc16(const uint8_t *data, size_t len, uint16_t crc);
 

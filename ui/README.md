@@ -187,3 +187,20 @@ fields are kept up to date for older tools.
 | `calibration.py` | calibration model, fits, capture checks, saving |
 
 Tests live in `../tests` (see the repository README).
+
+## Ground station link and tank pressure source
+
+- `--gs http://<gs>:<port>` (or `HTFP_GS_URL`) follows the ground station's
+  launch clock (`GET /api/launch_clock`, bearer token with view permission
+  from `HTFP_GS_TOKEN` or `--gs-token-file`; the token is never logged).
+  When the GS launches, the launch file opens from T0 − 15 s (with the
+  in-memory pre-roll) and closes at T0 + 20 s, the DAQ's launch-file window,
+  or later if the HTFP's own firing sequence is still running. A countdown
+  cancelled before T0 closes it. The header shows the GS link and T±.
+- Tank pressure: untick **Tank pressure from the HTFP PT** (or start with
+  `--no-tank-pt`) when the valve board provides the tank pressure. The UI
+  tells the board (CONFIG flag, applied while Idle and re-applied after a
+  board restart); the board stops sending the PT stream and the pressure
+  columns stay empty.
+- Upload of launch files to the GS and live thrust into the GS wait on the
+  GS endpoints (requested from the GS side).

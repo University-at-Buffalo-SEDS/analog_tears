@@ -159,8 +159,10 @@ size_t htfp_encode_block(const htfp_block_t *b, uint8_t *out)
       if ((b->channel[i] & 3u) == c) tmp[m++] = b->code[i];
     if (m) put_stream(&w, tmp, m, HTFP_AD_WIDTH);
   }
-  for (unsigned i = 0; i < b->n; ++i) tmp[i] = b->iadc[i];
-  put_stream(&w, tmp, b->n, HTFP_IADC_WIDTH);
+  if (!(b->flags & HTFP_BLOCK_FLAG_NO_PRESSURE)) {
+    for (unsigned i = 0; i < b->n; ++i) tmp[i] = b->iadc[i];
+    put_stream(&w, tmp, b->n, HTFP_IADC_WIDTH);
+  }
   if (w.overflow) return 0;
   /* Zero the pad bits of the last byte (bw_put zeroes each byte it starts). */
   return 18u + ((w.bits + 7u) >> 3);

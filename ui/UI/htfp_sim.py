@@ -93,7 +93,7 @@ def encode_block(seq: int, t_first_us: int, t_last_us: int, flags: int, ad_fs: i
                  channel: Sequence[int], code: Sequence[int], iadc: Sequence[int]) -> bytes:
     """DATA_BLOCK payload, byte-identical to htfp_encode_block()."""
     n = len(channel)
-    if not 1 <= n <= 48 or len(code) != n or len(iadc) != n:
+    if not 1 <= n <= 48 or len(code) != n or (len(iadc) != n and not flags & P.BLOCK_FLAG_NO_PRESSURE):
         raise ValueError("bad block")
     span = min(t_last_us - t_first_us, 0xFFFFFFFF)
     head = struct.pack("<HQIBBH", seq & 0xFFFF, t_first_us, span, n, flags, ad_fs)
@@ -104,7 +104,8 @@ def encode_block(seq: int, t_first_us: int, t_last_us: int, flags: int, ad_fs: i
         vals = [code[i] for i in range(n) if (channel[i] & 3) == c]
         if vals:
             put_stream(w, vals, P.AD_WIDTH)
-    put_stream(w, list(iadc), P.IADC_WIDTH)
+    if not flags & P.BLOCK_FLAG_NO_PRESSURE:
+        put_stream(w, list(iadc), P.IADC_WIDTH)
     payload = head + w.to_bytes()
     if len(payload) > P.MAX_PAYLOAD:
         raise ValueError("block does not fit in one frame")
@@ -121,7 +122,7 @@ def encode_status(**f) -> bytes:
         temp(f.get("adc_temp_c")), int(round(f.get("vdda_v", 3.3) * 1000)), f.get("blocks_sent", 0),
         f.get("blocks_dropped", 0), f.get("tx_bytes", 0), f.get("rx_frames", 0) & 0xFFFF,
         f.get("rx_rejected", 0) & 0xFFFF, f.get("commands", 0) & 0xFFFF, f.get("ad_errors", 0) & 0xFFFF,
-        f.get("ad_fs", 2), f.get("radio_result", 0), f.get("ad_restarts", 0))
+        f.get("ad_fs", 2), f.get("radio_result", 0), f.get("ad_restarts", 0)) + bytes([f.get("config_flags", 0)])
 
 
 def encode_ack(seq: int, cmd: str, pin_on: bool, result: int, state: int) -> bytes:
@@ -174,6 +175,7 @@ class SimBoard:
         self.radio_result = radio_result
         self.profile = profile
         self.ad_fs = 2
+        self.config_flags = 0
         self.state = 0
         self.outputs = 0
         self._fire_t: float | None = None
@@ -263,8 +265,11 @@ class SimBoard:
             self._ack(seq, cmd)
         elif ftype == P.T_CONFIG and len(payload) >= 2:
             (fs,) = struct.unpack_from("<H", payload)
-            if self.state == 0 and 1 <= fs <= 1023:
-                self.ad_fs = fs
+            if self.state == 0 and fs <= 1023:  # as the firmware: idle only, FS 0 keeps it
+                if len(payload) >= 3:
+                    self.config_flags = payload[2] & P.CFG_NO_PRESSURE
+                if fs:
+                    self.ad_fs = fs
 
     # -- model -----------------------------------------------------------------
     def _sequence(self, t: float) -> None:
@@ -365,6 +370,8 @@ class SimBoard:
             self._flag_dropped = True
             return
         flags = (P.BLOCK_FLAG_TIME_SYNC if self._sync_valid(self._now()) else 0)
+        if self.config_flags & P.CFG_NO_PRESSURE:
+            flags |= P.BLOCK_FLAG_NO_PRESSURE
         if self._flag_dropped:
             flags |= P.BLOCK_FLAG_DROPPED
             self._flag_dropped = False
@@ -383,4 +390,4 @@ class SimBoard:
             fire_ms=fire_ms, battery_v=12.42 - 0.002 * math.sin(now), mcu_temp_c=31.5 + 0.1 * math.sin(now / 9),
             adc_temp_c=27.0, vdda_v=3.302, blocks_sent=self.blocks_sent, blocks_dropped=self.blocks_dropped,
             tx_bytes=len(self._out), rx_frames=self.rx_frames, commands=self.commands, ad_fs=self.ad_fs,
-            radio_result=self.radio_result))
+            radio_result=self.radio_result, config_flags=self.config_flags))

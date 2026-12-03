@@ -44,6 +44,8 @@ static htfp_block_t g_block;
 static uint16_t g_block_seq;
 static uint8_t g_pending_flags;
 static uint16_t g_ad_fs = HTFP_AD7193_DEFAULT_FS;
+#define CFG_NO_PRESSURE 0x01u
+static uint8_t g_cfg_flags; /* CONFIG flags (CFG_*) */
 static uint32_t g_last_drdy_ms;
 static uint32_t g_last_restart_ms;
 static uint32_t g_ad_temp_due_ms;
@@ -220,6 +222,7 @@ static void block_flush(void)
   g_block.seq = g_block_seq++;
   g_block.ad_fs = g_ad_fs;
   g_block.flags |= g_pending_flags;
+  if (g_cfg_flags & CFG_NO_PRESSURE) g_block.flags |= HTFP_BLOCK_FLAG_NO_PRESSURE;
   int64_t off;
   if (htfp_timesync_offset(&g_sync, g_block.t_first_us, &off)) g_block.flags |= HTFP_BLOCK_FLAG_TIME_SYNC;
   const size_t len = htfp_encode_block(&g_block, payload);
@@ -319,7 +322,7 @@ static int16_t mcu_temp_c10(void)
 /* ---------------------------------------------------------------- status */
 static void send_status(void)
 {
-  uint8_t p[60];
+  uint8_t p[61];
   const uint64_t now_us = htfp_now_us();
   const uint32_t now_ms = HAL_GetTick();
   int64_t off = 0;
@@ -351,6 +354,7 @@ static void send_status(void)
   htfp_put16(p + 56, g_ad_fs);
   p[58] = g_radio_result;
   p[59] = g_ad_restarts;
+  p[60] = g_cfg_flags;
   (void)send(HTFP_T_STATUS, p, sizeof p);
 }
 
@@ -390,11 +394,14 @@ static void handle_frame(uint64_t rx_us)
     if (len < 2u) break;
     {
       const uint16_t fs = htfp_get16(p);
-      if (fs >= 1u && fs <= 1023u && g_seq.state == HTFP_STATE_IDLE) {
+      if (fs <= 1023u && g_seq.state == HTFP_STATE_IDLE) {
         block_flush();
-        g_ad_fs = fs;
-        (void)ad_start();
-        g_pending_flags |= HTFP_BLOCK_FLAG_DROPPED;
+        if (len >= 3u) g_cfg_flags = p[2] & CFG_NO_PRESSURE;
+        if (fs != 0u && fs != g_ad_fs) {
+          g_ad_fs = fs;
+          (void)ad_start();
+          g_pending_flags |= HTFP_BLOCK_FLAG_DROPPED;
+        }
       }
     }
     return;

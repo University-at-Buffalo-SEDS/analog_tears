@@ -273,6 +273,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ("vdda", "VDDA", "STM32 analog supply from VREFINT"),
             ("fs", "AD7193 FS", "Filter word: lower is faster and noisier"),
             ("fw", "Firmware", "From HELLO"),
+            ("gs", "Ground station", "GS launch clock: its launch opens the launch file (--gs)"),
         ]
         cols = 7
         for i, (key, title, tip) in enumerate(spec):
@@ -413,6 +414,13 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addLayout(row)
         self.fs_hint = label("Only while the board is Idle.", "muted")
         lay.addWidget(self.fs_hint)
+        # Tank pressure source: the HTFP PT, or off when the valve board has it.
+        self.tank_pt_check = QtWidgets.QCheckBox("Tank pressure from the HTFP PT")
+        self.tank_pt_check.setChecked(self.worker.tank_pt if self.worker is not None else True)
+        self.tank_pt_check.setToolTip("Untick when the valve board provides the tank pressure: the board stops "
+                                      "sending its PT stream (applied while the board is Idle).")
+        self.tank_pt_check.toggled.connect(self._on_tank_pt)
+        lay.addWidget(self.tank_pt_check)
         return f
 
     def _build_recording(self) -> QtWidgets.QFrame:
@@ -494,6 +502,8 @@ class MainWindow(QtWidgets.QMainWindow):
         w.samples.connect(self.on_samples, q)
         w.link_stats.connect(self.on_link_stats, q)
         w.board_status.connect(self.on_board_status, q)
+        if hasattr(w, "gs_status"):
+            w.gs_status.connect(self.on_gs_status, q)
         w.hello.connect(self.on_hello, q)
         w.ack.connect(self.on_ack, q)
         w.radio_check.connect(self.on_radio_check, q)
@@ -603,6 +613,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._set_badge(self.cmd_pending_badge, "WAITING FOR ACK", "info")
 
     @QtCore.pyqtSlot(object)
+    def on_gs_status(self, st: dict) -> None:
+        label = st.get("label", "")
+        t0 = st.get("t0_utc_s")
+        if st.get("ok") and t0 is not None:
+            dt = time.time() - t0
+            label = f"T{'+' if dt >= 0 else '-'}{abs(dt):.0f} s"
+        self.metrics["gs"].set(label, "ok" if st.get("ok") else "danger")
+
     def on_board_status(self, st: P.Status) -> None:
         prev_state = self._status.state if self._status else None
         self._status = st
@@ -874,6 +892,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._send_command(cmd, on)
         self.cmd_status_lbl.setText(f"Sent: {cmd} {'ON' if on else 'OFF'} (waiting…)")
         set_prop(self.cmd_status_lbl, "notice", "info")
+
+    def _on_tank_pt(self, enabled: bool) -> None:
+        if self.worker is not None:
+            self.worker.set_tank_pt(enabled)
 
     def _on_apply_fs(self) -> None:
         fs = int(self.fs_spin.value())

@@ -49,7 +49,10 @@ class CodecVectors(unittest.TestCase):
                 self.assertEqual(b.ad_fs, v["ad_fs"])
                 self.assertEqual(b.channel, v["channel"])
                 self.assertEqual(b.code, v["code"])
-                self.assertEqual(b.iadc, v["iadc"])
+                if v["flags"] & P.BLOCK_FLAG_NO_PRESSURE:
+                    self.assertEqual(b.iadc, [None] * len(v["channel"]))
+                else:
+                    self.assertEqual(b.iadc, v["iadc"])
                 self.assertEqual(b.times_us()[-1], v["t_last_us"])
 
     def test_quiet_load_cell_compresses_at_least_2x(self):
@@ -58,6 +61,11 @@ class CodecVectors(unittest.TestCase):
         raw = n * 22  # the old link: one 22-byte packet per conversion
         self.assertLess(len(v["frame"]) // 2 * 2, raw)
         self.assertLess(len(v["frame"]) // 2, n * (3 + 2) / 2)  # < half of 3 B code + 2 B pressure
+
+    def test_no_pressure_block_is_smaller(self):
+        quiet = next(v for v in self.vectors if v["name"] == "quiet")
+        off = next(v for v in self.vectors if v["name"] == "no_pressure")
+        self.assertLess(len(off["frame"]), len(quiet["frame"]))
 
     def test_reader_skips_garbage_and_split_frames(self):
         stream = b"".join(bytes.fromhex(v["frame"]) for v in self.vectors[:5])
