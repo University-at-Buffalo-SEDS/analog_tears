@@ -34,7 +34,8 @@ class EndToEnd(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         d = Path(self.dir.name)
         self.cal_path = d / "loadcell_calibration.json"
-        shutil.copy(ROOT / "ui" / "UI" / "loadcell_calibration.json", self.cal_path)
+        # A fixed file, not the operator's working calibration (which may be mid-edit).
+        shutil.copy(ROOT / "tests" / "fixtures" / "loadcell_calibration.json", self.cal_path)
         self.data = d / "Data"
         self.worker = RadioWorker(com_port="dummy", calibration_path=self.cal_path, data_dir=self.data)
         self.win = MainWindow(worker=self.worker, port_label="SIM")

@@ -345,8 +345,12 @@ class SimBoard:
             self._send(P.T_HELLO, encode_hello(2, 0, self.radio_result, 115200, self.profile))
             self._next_hello_t = now + 10.0
 
+    # As the firmware (HTFP_SYNC_STALE_US in firmware/Core/Inc/htfp_logic.h).
+    SYNC_STALE_S = 120.0
+
     def _sync_valid(self, now: float) -> bool:
-        return bool(self._sync_samples) and self._last_sync_t is not None and now - self._last_sync_t < 10.0
+        return (bool(self._sync_samples) and self._last_sync_t is not None
+                and now - self._last_sync_t < self.SYNC_STALE_S)
 
     def offset_us(self) -> int:
         return max(self._sync_samples) if self._sync_samples else 0

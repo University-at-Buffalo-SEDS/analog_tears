@@ -192,7 +192,9 @@ class SikCheck(unittest.TestCase):
         for baud, data in modem.writes:
             if data == b"+++" and baud not in probed:
                 probed.append(baud)
-        self.assertEqual(probed, [115200, 57600, 230400, 38400, 19200, 9600])
+        import json
+        profile = json.loads((ROOT / "config" / "rfd-profile.json").read_text())
+        self.assertEqual(probed, profile["probe_bauds"])
         self.assertEqual(modem.baudrate, 115200)  # left where it was
 
     def test_names_the_modem_does_not_list_are_skipped(self):
