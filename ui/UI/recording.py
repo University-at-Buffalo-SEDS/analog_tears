@@ -27,7 +27,7 @@ from typing import Callable, Optional
 
 CSV_COLUMNS = [
     "utc_iso", "utc_epoch_s", "time_synced", "board_us", "block_seq", "ad_channel",
-    "ch0_v", "ch1_v", "load_kg", "pressure_raw", "pressure_psi", "state", "outputs",
+    "ch0_v", "ch1_v", "kg1000_kg", "kg50_kg", "load_kg", "pressure_raw", "pressure_psi", "state", "outputs",
 ]
 CSV_HEADER_LINE = ",".join(CSV_COLUMNS) + "\n"
 
@@ -50,7 +50,10 @@ class RowBuilder:
         self.ch0_v: Optional[float] = None
         self.ch1_v: Optional[float] = None
 
-    def line(self, s, load_kg: float, psi: float, state: int, outputs: int) -> str:
+    def line(self, s, load_kg: float, psi: float, state: int, outputs: int,
+             kg1000: float = math.nan, kg50: float = math.nan) -> str:
+        """load_kg is the 1000 kg reading with the KG50 unloading added
+        (calibration.kg1000_with_kg50_unloading); kg1000/kg50 are the cells."""
         if s.channel == 0:
             self.ch0_v = s.volts
         elif s.channel == 1:
@@ -58,7 +61,7 @@ class RowBuilder:
         return ",".join((
             utc_iso(s.utc_us), f"{s.utc_us / 1e6:.6f}", "1" if s.synced else "0", str(s.board_us),
             str(s.block_seq), str(s.channel), _f(self.ch0_v, ".9e"), _f(self.ch1_v, ".9e"),
-            _f(load_kg, ".4f"), str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
+            _f(kg1000, ".4f"), _f(kg50, ".4f"), _f(load_kg, ".4f"), str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
         )) + "\n"
 
 

@@ -93,7 +93,7 @@ class Rows(unittest.TestCase):
         self.assertAlmostEqual(float(f1["ch1_v"]), 2e-4)
         self.assertEqual((f1["ad_channel"], f1["block_seq"], f1["pressure_raw"], f1["state"], f1["outputs"]),
                          ("1", "7", "1501", "2", "3"))
-        self.assertEqual(len(R.CSV_COLUMNS), 13)
+        self.assertEqual(len(R.CSV_COLUMNS), 15)
 
 
 class Spooler(unittest.TestCase):

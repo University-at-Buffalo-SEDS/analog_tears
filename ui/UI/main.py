@@ -25,7 +25,7 @@ from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
 import rfd_modem
-from calibration import Calibration
+from calibration import Calibration, kg1000_with_kg50_unloading
 from link import LinkDecoder
 from radio import Radio, is_sim_port
 from recording import CSV_HEADER_LINE, CsvSpooler, LaunchRecorder, RowBuilder
@@ -402,9 +402,11 @@ class RadioWorker(QtCore.QThread):
         for s in samples:
             ch1_v = s.volts if s.channel == 1 else rows.ch1_v
             ch0_v = s.volts if s.channel == 0 else rows.ch0_v
-            load = cal.ch1(ch1_v) if ch1_v is not None else float("nan")
+            kg1000 = cal.ch1(ch1_v) if ch1_v is not None else float("nan")
+            kg50 = cal.ch0(ch0_v) if ch0_v is not None else float("nan")
+            load = kg1000_with_kg50_unloading(kg1000, kg50)
             psi = cal.iadc(s.iadc)
-            line = rows.line(s, load, psi, state, outputs)
+            line = rows.line(s, load, psi, state, outputs, kg1000, kg50)
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:
@@ -418,7 +420,7 @@ class RadioWorker(QtCore.QThread):
             batch["ch1_v"].append(float("nan") if ch1_v is None else ch1_v)
             batch["ch0_v"].append(float("nan") if ch0_v is None else ch0_v)
             batch["load_kg"].append(load)
-            batch["ch0_kg"].append(cal.ch0(ch0_v) if ch0_v is not None else float("nan"))
+            batch["ch0_kg"].append(kg50)
             batch["psi"].append(psi)
         self.launch.add_lines(lines_for_launch)
         if lines_for_log:

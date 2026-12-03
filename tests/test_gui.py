@@ -94,7 +94,7 @@ class EndToEnd(unittest.TestCase):
         csv_path = Path(win.filename_edit.text())
         lines = csv_path.read_text().splitlines()
         self.assertEqual(lines[0].split(","), ["utc_iso", "utc_epoch_s", "time_synced", "board_us", "block_seq",
-                                              "ad_channel", "ch0_v", "ch1_v", "load_kg", "pressure_raw",
+                                              "ad_channel", "ch0_v", "ch1_v", "kg1000_kg", "kg50_kg", "load_kg", "pressure_raw",
                                               "pressure_psi", "state", "outputs"])
         self.assertGreater(len(lines), 500)
         last = dict(zip(lines[0].split(","), lines[-1].split(",")))

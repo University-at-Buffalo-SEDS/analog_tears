@@ -556,7 +556,8 @@ class MainWindow(QtWidgets.QMainWindow):
         ch = np.asarray(b["channel"])
         m1 = ch == 1
         m0 = ch == 0
-        self._append("load", x[m1], np.asarray(b["load_kg"], dtype=float)[m1])
+        # The 1000 kg reading includes the KG50 unloading, so it moves with either channel.
+        self._append("load", x, np.asarray(b["load_kg"], dtype=float))
         self._append("load_raw", x[m1], np.asarray(b["volts"], dtype=float)[m1])
         self._append("ch0", x[m0], np.asarray(b["ch0_kg"], dtype=float)[m0])
         self._append("psi", x, np.asarray(b["psi"], dtype=float))

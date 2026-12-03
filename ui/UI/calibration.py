@@ -79,7 +79,7 @@ class Sensor:
 SENSORS = [
     Sensor("KG1000", "1000 kg load cell", "ch1", "V", "kg", "#22d3ee", 1),
     Sensor("IADC", "Tank pressure", "iadc", "raw", "psi", "#a78bfa", None),
-    Sensor("CH0", "Load cell ch0", "ch0", "V", "kg", "#f59e0b", 0),
+    Sensor("KG50", "50 kg load cell", "ch0", "V", "kg", "#f59e0b", 0),
 ]
 SENSOR_BY_CHANNEL = {s.channel: s for s in SENSORS}
 
@@ -345,6 +345,23 @@ class ChannelEval:
         if not self.valid:
             return math.nan
         return self._base(raw) - self._tare
+
+
+def kg1000_with_kg50_unloading(kg1000: float, kg50: float) -> float:
+    """The 1000 kg reading, as the ground station and DAQ count it.
+
+    The rocket hangs from the 50 kg cell (ch0), and thrust fully unloads it
+    before the 1000 kg cell (ch1) takes any load. So a negative KG50 reading
+    is load the stand is carrying through thrust and counts positively toward
+    the 1000 kg reading; a positive KG50 reading (the rocket and propellant on
+    the hook) adds nothing. With KG50 uncalibrated, the 1000 kg cell alone.
+    (The ground station's post-burn report additionally removes the
+    propellant burned; that needs the whole burn and is not a live value.)"""
+    if not math.isfinite(kg1000):
+        return math.nan
+    if not math.isfinite(kg50):
+        return kg1000
+    return kg1000 + max(0.0, -kg50)
 
 
 class Calibration:

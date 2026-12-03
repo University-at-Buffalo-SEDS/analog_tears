@@ -323,5 +323,20 @@ class Saving(unittest.TestCase):
         self.assertEqual(C.load_file(p)["extra_channels"]["ch0"]["linear"]["m"], 1000.0)
 
 
+
+class Kg50Unloading(unittest.TestCase):
+    """The 1000 kg reading counts KG50 unloading as the GS/DAQ do."""
+
+    def test_negative_kg50_adds_positive_kg50_does_not(self):
+        f = C.kg1000_with_kg50_unloading
+        self.assertEqual(f(0.0, 38.5), 0.0)       # rocket + propellant on the hook
+        self.assertEqual(f(0.0, -12.0), 12.0)     # thrust unloading the hook
+        self.assertEqual(f(250.0, -41.0), 291.0)  # lifted: both cells carry thrust
+        self.assertEqual(f(250.0, float("nan")), 250.0)  # KG50 uncalibrated
+        self.assertTrue(C.math.isnan(f(float("nan"), -5.0)))
+
+    def test_ch0_is_the_50_kg_cell(self):
+        self.assertEqual(C.SENSOR_BY_CHANNEL["ch0"].id, "KG50")
+
 if __name__ == "__main__":
     unittest.main()

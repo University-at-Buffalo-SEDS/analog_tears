@@ -105,7 +105,9 @@ One row per AD7193 conversion (≈600/s at FS 2).
 | `block_seq` | DATA_BLOCK sequence number |
 | `ad_channel` | AD7193 channel of this conversion (0 or 1) |
 | `ch0_v`, `ch1_v` | AD7193 pin volts, last known value of each channel |
-| `load_kg` | calibrated ch1 (empty when uncalibrated) |
+| `kg1000_kg` | calibrated 1000 kg cell (ch1) |
+| `kg50_kg` | calibrated 50 kg cell (ch0) |
+| `load_kg` | the 1000 kg reading: `kg1000_kg + max(0, −kg50_kg)`. The rocket hangs from the 50 kg cell and thrust unloads it fully before the 1000 kg cell takes load, so a negative KG50 counts toward it (as the ground station and DAQ count it); empty when ch1 is uncalibrated |
 | `pressure_raw` | STM32 12-bit tank pressure reading at this conversion |
 | `pressure_psi` | calibrated pressure (empty when uncalibrated) |
 | `state` | board state: 0 idle, 1 firing, 2 pilot open, 3 pilot closed, 4 complete |
@@ -119,7 +121,7 @@ the ground station's calibration tab without temperature compensation and
 takes samples from the radio worker in-process.
 
 - Sensors: **1000 kg load cell** (AD7193 ch1, volts → kg), **Tank pressure**
-  (STM32 counts → psi) and an optional **Load cell ch0** (volts → kg).
+  (STM32 counts → psi) and the **50 kg load cell** on ch0 (volts → kg; tare it with the rocket hanging empty, so thrust unloading reads negative).
   Load-cell readings are shown and entered in mV and stored in volts.
 - Guided sequence: Low → High (zero first, then add weights) or High → Low
   (heaviest first, then "Finish at zero"). "New sequence…" needs the "I
