@@ -73,8 +73,8 @@ class EncoderRoundTrip(unittest.TestCase):
         self.assertEqual((st.state, st.outputs, st.offset_us, st.radio_result), (2, 3, -7, 2))
         self.assertIsNone(st.mcu_temp_c)
         self.assertAlmostEqual(st.adc_temp_c, 25.3)
-        h = P.decode_hello(S.encode_hello(2, 1, 1, 115200, "htfp-sik-250k"))
-        self.assertEqual((h.fw_major, h.fw_minor, h.baud, h.profile), (2, 1, 115200, "htfp-sik-250k"))
+        h = P.decode_hello(S.encode_hello(2, 1, 1, 115200, "htfp-sik-224k"))
+        self.assertEqual((h.fw_major, h.fw_minor, h.baud, h.profile), (2, 1, 115200, "htfp-sik-224k"))
         a = P.decode_ack(S.encode_ack(9, "T", True, 0, 0))
         self.assertEqual((a.seq, a.cmd, a.pin_on), (9, "T", True))
 

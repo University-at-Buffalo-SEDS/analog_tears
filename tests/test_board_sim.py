@@ -62,13 +62,13 @@ class BoardSimulation(unittest.TestCase):
 
     def test_radio_check_fixed_a_factory_modem(self):
         m = self.sim["modem"]
-        self.assertEqual((m["baud"], m["air"], m["netid"], m["ecc"]), (115200, 250, 47, 0))
+        self.assertEqual((m["baud"], m["air"], m["netid"], m["ecc"]), (115200, 224, 47, 0))
         self.assertEqual((m["saves"], m["resets"]), (1, 1))
         self.assertEqual(m["txpower"], 30)  # report-only: untouched
         self.assertTrue(self.hellos)
         h = self.hellos[0]
         self.assertEqual((h.version, h.fw_major, h.radio_result, h.baud, h.profile),
-                         (2, 2, 2, 115200, "htfp-sik-250k"))
+                         (2, 2, 2, 115200, "htfp-sik-224k"))
         self.assertTrue(all(s.radio_result == 2 for s in self.status))
         self.assertLess(self.t0, 12.0, "boot (radio fix + AD7193 start) took too long")
 

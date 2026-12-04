@@ -1,7 +1,7 @@
 {
-  "name": "htfp-sik-250k",
+  "name": "htfp-sik-224k",
   "firmware": "SiK",
-  "note": "RFD900 SiK point-to-point pair for the HTFP link. Both radios are checked against this file: the board at boot, the UI when it opens the port. Throughput over range: highest air rate, ECC/MAVLink/resend off. Registers are matched by name.",
+  "note": "RFD900 SiK point-to-point pair for the HTFP link. Both radios are checked against this file: the board at boot, the UI when it opens the port. Throughput over range: highest air rate the RFD900x2 (SiK 3.64) accepts (224; it refuses 250 and 192), ECC/MAVLink/resend off. Registers are matched by name.",
   "serial_baud": 115200,
   "probe_bauds": [
     115200,
@@ -10,7 +10,7 @@
   ],
   "targets": {
     "SERIAL_SPEED": 115,
-    "AIR_SPEED": 250,
+    "AIR_SPEED": 224,
     "NETID": 47,
     "ECC": 0,
     "MAVLINK": 0,
