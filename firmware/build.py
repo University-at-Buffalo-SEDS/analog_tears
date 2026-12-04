@@ -71,7 +71,64 @@ class UI:
         }.get(kind, "•")
 
     def say(self, kind: str, msg: str) -> None:
-        print(f"{self.sym(kind)} {msg}")
+        if _use_color():
+            code = _COLORS.get(kind, "0")
+            body = msg if kind in ("run", "info") else f"\033[{code}m{msg}\033[0m"
+            print(f"\033[1;{code}m{self.sym(kind)}\033[0m {body}", flush=True)
+        else:
+            print(f"{self.sym(kind)} {msg}", flush=True)
+
+
+_COLORS = {"ok": "32", "warn": "33", "err": "31", "run": "36", "info": "34"}
+
+
+def _use_color() -> bool:
+    """ANSI colour on a terminal; off when piped, with NO_COLOR or TERM=dumb."""
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+# Progress lines a tool prints one per update ("120/254 pages written",
+# "Download [====   ]  42%"): on a terminal they overwrite each other.
+_PROGRESS_RE = re.compile(r"^\s*(\d+\s*/\s*\d+\b.*\b(pages?|bytes|written|erased|sectors?)\b.*|.*\b\d{1,3}(\.\d+)?\s*%\s*)$")
+
+
+def _run_streamed(cmd: list[str], cwd: Optional[Path], env: Optional[dict[str, str]]) -> int:
+    """Run cmd and copy its output to the terminal, rewriting progress lines
+    in place (carriage return) instead of one line per update."""
+    proc = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+    assert proc.stdout is not None
+    out = sys.stdout
+    in_progress = False
+    buf = ""
+
+    def emit(line: str, final: bool) -> None:
+        nonlocal in_progress
+        if _PROGRESS_RE.match(line):
+            out.write("\r\033[K" + line.rstrip())
+            in_progress = True
+        elif line.strip() or final:
+            if in_progress:
+                out.write("\n")
+                in_progress = False
+            out.write(line.rstrip() + "\n")
+        out.flush()
+
+    while True:
+        chunk = proc.stdout.read(4096)
+        if not chunk:
+            break
+        buf += chunk.decode("utf-8", "replace")
+        parts = re.split(r"\r\n|\r|\n", buf)
+        buf = parts.pop()
+        for line in parts:
+            emit(line, False)
+    if buf:
+        emit(buf, True)
+    if in_progress:
+        out.write("\n")
+        out.flush()
+    return proc.wait()
 
 
 # ---------------------------
@@ -112,7 +169,12 @@ def which(cmd: str) -> Optional[str]:
 def run(ui: UI, cmd: list[str], cwd: Optional[Path] = None, env: Optional[dict[str, str]] = None) -> None:
     ui.say("run", " ".join(shlex.quote(c) for c in cmd))
     try:
-        subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None, env=env)
+        if sys.stdout.isatty():
+            code = _run_streamed(cmd, cwd, env)
+            if code:
+                raise subprocess.CalledProcessError(code, cmd)
+        else:
+            subprocess.run(cmd, check=True, cwd=str(cwd) if cwd else None, env=env)
     except FileNotFoundError:
         raise FriendlyError(f"Command not found: {cmd[0]}\n"
                             f"Make sure it's installed and on PATH.")
