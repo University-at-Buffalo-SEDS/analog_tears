@@ -268,6 +268,57 @@ class EndToEnd(unittest.TestCase):
         span1000 = win.p_load.viewRange()[1]
         self.assertNotEqual(span50, span1000)
 
+    def live_curves(self):
+        import pyqtgraph as pg
+        return [item for p in self.win.plots for item in p.listDataItems()
+                if isinstance(item, pg.PlotDataItem)]
+
+    def test_live_curves_use_thin_pens(self):
+        """Wide antialiased pens cost ~80 ms per curve per frame at 1200 Hz (GUI at
+        ~1 fps); width 1 draws in under a millisecond. No live curve may go wider,
+        in either display mode."""
+        curves = self.live_curves()
+        self.assertGreaterEqual(len(curves), 3)
+        for raw in (False, True, False):
+            if self.win.raw_values_btn.isChecked() != raw:
+                self.win.raw_values_btn.click()
+                self.app.processEvents()
+            for c in self.live_curves():
+                pen = c.opts["pen"]
+                pen = pen if hasattr(pen, "widthF") else __import__("pyqtgraph").mkPen(pen)
+                self.assertLessEqual(pen.widthF(), 1.0, f"{c.name() or c} pen is {pen.widthF()} wide (raw={raw})")
+
+    def test_live_pens_redraw_a_full_window_fast(self):
+        """Render smoke with the window's own live-curve pens: three plots each
+        holding a full 10 s window at 2400 Hz must repaint well inside a frame.
+        Fixed data in a separate widget, so the running sim can't swap in short
+        live data. Width-2 antialiased pens take ~0.5 s here; width 1 ~6 ms."""
+        import numpy as np
+        import pyqtgraph as pg
+        n = 24_000
+        t = np.linspace(-10.0, 0.0, n)
+        y = np.sin(t * 37.0) + np.random.default_rng(1).normal(0, 0.2, n)
+        widget = pg.GraphicsLayoutWidget()
+        widget.resize(1000, 600)
+        widget.show()
+        try:
+            for row, live in enumerate((self.win.c_ch0, self.win.c_load, self.win.c_psi)):
+                plot = widget.addPlot(row=row, col=0)
+                curve = plot.plot(t, y, pen=live.opts["pen"])
+                curve.setDownsampling(auto=True, method="peak")
+                curve.setClipToView(True)
+            self.app.processEvents()
+            widget.grab()   # warm caches
+            best = min(self._timed_grab(widget) for _ in range(3))
+        finally:
+            widget.close()
+        self.assertLess(best, 0.15, f"live curves took {best * 1000:.0f} ms to repaint")
+
+    def _timed_grab(self, widget):
+        start = time.perf_counter()
+        widget.grab()
+        return time.perf_counter() - start
+
     def test_raw_toggle_maps_each_plot_to_its_own_channel(self):
         win = self.win
         self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))

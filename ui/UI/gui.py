@@ -56,6 +56,9 @@ def _f(v: Optional[float], fmt: str, unit: str = "") -> str:
     return format(v, fmt) + (f" {unit}" if unit else "")
 
 
+# Width of every live (streaming) curve pen. Keep it at 1; see _build_plots.
+LIVE_PEN_WIDTH = 1
+
 class Series:
     """Fixed-capacity ring of float samples with a parallel time axis."""
 
@@ -358,9 +361,11 @@ class MainWindow(QtWidgets.QMainWindow):
             p.hideAxis("bottom")             # the PT plot carries the shared time axis
         self._style_load_plots()
         self._apply_pt_role_labels("")
-        self.c_ch0 = self.p_kg50.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=2))
-        self.c_load = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_KG1000, width=2))
-        self.c_psi = self.p_psi.plot([], [], pen=pg.mkPen(T.PLOT_IADC, width=2))
+        # Live curves stay at width 1: Qt draws wider antialiased pens about 100x
+        # slower (~80 ms per curve at 1200 Hz), which pegged the GUI thread at ~1 fps.
+        self.c_ch0 = self.p_kg50.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=LIVE_PEN_WIDTH))
+        self.c_load = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_KG1000, width=LIVE_PEN_WIDTH))
+        self.c_psi = self.p_psi.plot([], [], pen=pg.mkPen(T.PLOT_IADC, width=LIVE_PEN_WIDTH))
         for c in (self.c_ch0, self.c_load, self.c_psi):
             c.setDownsampling(auto=True, method="peak")
             c.setClipToView(True)

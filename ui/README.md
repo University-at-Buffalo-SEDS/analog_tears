@@ -90,6 +90,8 @@ fitted** instead of a curve and its readouts show "—". Show raw still plots
 its ch0 volts, so a fitted but uncalibrated cell can be checked before
 calibrating it.
 
+Live curves are drawn with 1 px pens. Wider antialiased pens cost Qt about 100x more per frame (the GUI fell to ~1 fps at 1200 Hz); `tests/test_gui.py` fails if a live curve gets a wider pen or a full 10 s window takes more than 150 ms to repaint.
+
 ## Time
 
 The UI sends TIME_SYNC (UTC µs) once a second while the port is open and never
