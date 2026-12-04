@@ -65,6 +65,31 @@ ACK within 2 s shows "ACK timeout". The board's own sequence ACKs (sequence 0)
 update the output indicators. The AD7193 FS (1..1023, default 2) can be changed
 only while the board is Idle.
 
+## Live plots
+
+Three plots on one time axis (the PT plot carries it; panning or zooming one
+moves all three in time), each with its own y scale and its own Now / Max /
+Min readouts over the plot window:
+
+| plot | calibrated | Show raw |
+|---|---|---|
+| **50kg Load Cell** | `kg50_kg`, kg (ch0) | ch0 pin voltage, mV |
+| **1000kg Load Cell: Weight / Thrust** | `load_kg`, kg (the 1000 kg cell with the KG50 unloading) | ch1 pin voltage, mV |
+| **Tank / Chamber Pressure** (PT role) | psi | STM32 counts |
+
+Load plots scale symmetrically about zero when calibrated and min..max in raw
+mode; raw volts are shown in mV and recorded in V. A badge over each readout
+group gives that sensor's health: **OK**, **NO DATA** (nothing on its channel
+for 2 s while others arrive), **RAILED** (AD7193 input at its limit: cell
+unplugged or overloaded), **NOT CALIBRATED**, **INVALID** (no calibrated value,
+e.g. the 1000 kg load while the 50 kg cell is stale) or **OFF** (PT role Off).
+
+With no 50 kg calibration loaded (the GS stream then says `kg50_absent` and
+`load_kg` is the 1000 kg cell alone) the 50 kg plot shows **50 kg cell not
+fitted** instead of a curve and its readouts show "—". Show raw still plots
+its ch0 volts, so a fitted but uncalibrated cell can be checked before
+calibrating it.
+
 ## Time
 
 The UI sends TIME_SYNC (UTC µs) once a second while the port is open and never
@@ -153,6 +178,8 @@ takes samples from the radio worker in-process.
   crash, until Save. Save writes only the selected sensor, bumps `revision`,
   refuses if the file's revision changed since it was loaded, and keeps the
   previous file in `calibration_backups/`. The main window reloads it.
+  Its Calibration section lists which channels the loaded file covers
+  (1000 kg, 50 kg, PT); each load cell is calibrated and tared on its own.
 
 File format (version 2, the GS shape without thermal data):
 

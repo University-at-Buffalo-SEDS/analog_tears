@@ -65,6 +65,9 @@ class RadioWorker(QtCore.QThread):
     status = QtCore.pyqtSignal(str)
     link_state = QtCore.pyqtSignal(bool)
     calibration_status = QtCore.pyqtSignal(bool, str)
+    # {"ch1": bool, "ch0": bool, "iadc": bool}: which channels the loaded
+    # calibration covers. ch0 False is what the GS stream sends as kg50_absent.
+    calibration_channels = QtCore.pyqtSignal(object)
 
     ACK_GUARD_SECONDS = 0.5
     ACK_WAIT_TIMEOUT_SECONDS = 2.0
@@ -271,6 +274,8 @@ class RadioWorker(QtCore.QThread):
         self._cal = Calibration.load(self._calibration_path)
         ok = self._cal.loaded
         self.calibration_status.emit(ok, str(self._calibration_path))
+        self.calibration_channels.emit({"ch1": self._cal.ch1.valid, "ch0": self._cal.ch0.valid,
+                                        "iadc": self._cal.iadc.valid})
         self.status.emit("Calibration: loaded" if ok else "Calibration: not loaded (uncalibrated values hidden)")
         if self._cal.cfg is not None:
             self._log_event("info", "calibration_loaded", str(self._calibration_path),

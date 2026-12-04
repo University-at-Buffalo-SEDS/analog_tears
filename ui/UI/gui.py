@@ -19,6 +19,7 @@ import htfp_protocol as P
 import gs_panel
 import theme as T
 import ui_settings
+from calibration import AD_RAIL_V
 from theme import Metric, button, card, label, set_prop
 
 IGNITER_AUTH_FILE = Path(__file__).with_name("igniter_auth.json")
@@ -93,6 +94,13 @@ class Series:
             return self.t[: self.n], self.y[: self.n]
         return np.concatenate((self.t[self.i:], self.t[: self.i])), np.concatenate((self.y[self.i:], self.y[: self.i]))
 
+    def last(self) -> Optional[tuple[float, float]]:
+        """(t, y) of the newest sample, None when empty."""
+        if not self.n:
+            return None
+        k = (self.i - 1) % self.cap
+        return float(self.t[k]), float(self.y[k])
+
     def window(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
         t, y = self.arrays()
         if not len(t):
@@ -148,8 +156,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._hello: Optional[P.Hello] = None
         self._last_status_mono: Optional[float] = None
         self._cal_window = None
+        # No calibrated 50 kg cell: the GS stream says kg50_absent and the 50 kg
+        # plot shows "not fitted". From the worker's calibration_channels.
+        self._kg50_absent = False
+        self._cal_valid: Optional[dict] = None
         cap = int(history)
-        self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "psi", "iadc_raw")}
+        self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "ch0_raw", "psi", "iadc_raw")}
         self._flt = {k: Series(cap) for k in self._series}
 
         root = QtWidgets.QWidget()
@@ -295,32 +307,79 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(16, 12, 16, 12)
         lay.setSpacing(10)
 
+        # One readout group per plot: a heading with a health badge over
+        # now / max / min of what that plot shows.
         readouts = QtWidgets.QHBoxLayout()
-        readouts.setSpacing(8)
-        self.load_cur = Metric("Load (kg)")
-        self.load_max = Metric("Load max")
-        self.load_min = Metric("Load min")
-        self.psi_cur = Metric(f"{self._pt_name()} (psi)")
-        self.psi_max = Metric("Pressure max")
-        self.psi_min = Metric("Pressure min")
-        for w in (self.load_cur, self.load_max, self.load_min, self.psi_cur, self.psi_max, self.psi_min):
-            readouts.addWidget(w, 1)
+        readouts.setSpacing(12)
+        self.readout_groups: dict[str, dict] = {}
+        for key, name, colour in (("kg50", "50 kg load cell", T.PLOT_CH0), ("kg1000", "1000 kg load cell", T.PLOT_KG1000),
+                                  ("psi", self._pt_name(), T.PLOT_IADC)):
+            g = QtWidgets.QVBoxLayout()
+            g.setSpacing(4)
+            head = QtWidgets.QHBoxLayout()
+            head.setSpacing(6)
+            name_lbl = label(name.upper(), "metricLabel")
+            name_lbl.setStyleSheet(f"color: {colour};")
+            badge = label("—", badge="muted")
+            head.addWidget(name_lbl)
+            head.addStretch(1)
+            head.addWidget(badge)
+            g.addLayout(head)
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(6)
+            cur, hi, lo = Metric("Now"), Metric("Max"), Metric("Min")
+            for w in (cur, hi, lo):
+                w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+                row.addWidget(w, 1)
+            g.addLayout(row)
+            readouts.addLayout(g, 1)
+            self.readout_groups[key] = {"name": name_lbl, "badge": badge, "cur": cur, "max": hi, "min": lo}
+        rg = self.readout_groups
+        self.kg50_cur, self.kg50_max, self.kg50_min = rg["kg50"]["cur"], rg["kg50"]["max"], rg["kg50"]["min"]
+        self.load_cur, self.load_max, self.load_min = rg["kg1000"]["cur"], rg["kg1000"]["max"], rg["kg1000"]["min"]
+        self.psi_cur, self.psi_max, self.psi_min = rg["psi"]["cur"], rg["psi"]["max"], rg["psi"]["min"]
+        self.kg50_badge, self.load_badge, self.psi_badge = rg["kg50"]["badge"], rg["kg1000"]["badge"], rg["psi"]["badge"]
         lay.addLayout(readouts)
 
+        # Three plots on one time axis: 50 kg cell, 1000 kg cell, PT. Each
+        # scales its own y; panning or zooming one moves all three in time.
         self.plot_widget = pg.GraphicsLayoutWidget()
         self.plot_widget.setBackground(T.PANEL_BACKGROUND)
-        self.p_load = self.plot_widget.addPlot(row=0, col=0)
-        self.p_psi = self.plot_widget.addPlot(row=1, col=0)
-        self.p_psi.setXLink(self.p_load)
-        T.style_plot(self.p_load, title="1000kg Load Cell: Weight / Thrust", left="kg")
-        T.style_plot(self.p_psi, title=self._pt_name(), left="psi", bottom="time (s)")
+        self.plot_widget.ci.layout.setVerticalSpacing(4)
+        self.p_kg50 = self.plot_widget.addPlot(row=0, col=0)
+        self.p_load = self.plot_widget.addPlot(row=1, col=0)
+        self.p_psi = self.plot_widget.addPlot(row=2, col=0)
+        self.p_kg50.setXLink(self.p_psi)
+        self.p_load.setXLink(self.p_psi)
+        self.plots = (self.p_kg50, self.p_load, self.p_psi)
+        for p in self.plots:
+            p.getAxis("left").setWidth(72)   # same width: the three time axes line up
+        for p in (self.p_kg50, self.p_load):
+            p.hideAxis("bottom")             # the PT plot carries the shared time axis
+        self._style_load_plots()
+        self._apply_pt_role_labels("")
+        self.c_ch0 = self.p_kg50.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=2))
         self.c_load = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_KG1000, width=2))
-        self.c_ch0 = self.p_load.plot([], [], pen=pg.mkPen(T.PLOT_CH0, width=1.5))
         self.c_psi = self.p_psi.plot([], [], pen=pg.mkPen(T.PLOT_IADC, width=2))
-        for c in (self.c_load, self.c_ch0, self.c_psi):
+        for c in (self.c_ch0, self.c_load, self.c_psi):
             c.setDownsampling(auto=True, method="peak")
             c.setClipToView(True)
+        self.p_kg50.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
         self.p_load.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
+        # Shown over the 50 kg plot when this HTFP has no calibrated 50 kg cell
+        # (the GS stream then says kg50_absent).
+        self.kg50_overlay = QtWidgets.QGraphicsRectItem(self.p_kg50.vb)
+        self.kg50_overlay.setBrush(pg.mkBrush(T.PANEL_BACKGROUND_ALT))
+        self.kg50_overlay.setPen(pg.mkPen(T.WARNING_BORDER, width=1))
+        self.kg50_overlay_text = QtWidgets.QGraphicsTextItem(self.kg50_overlay)
+        self.kg50_overlay_text.setHtml(
+            f"<div align='center'><span style='color:{T.WARNING_TEXT};font-size:{T.TEXT_LG}px;font-weight:700'>"
+            f"50 kg cell not fitted</span><br><span style='color:{T.TEXT_MUTED};font-size:{T.TEXT_XS}px'>"
+            "No 50 kg (ch0) calibration loaded. If the cell is fitted, calibrate it under Calibration; "
+            "Show raw plots its ch0 volts.</span></div>")
+        self.kg50_overlay.setZValue(1000)
+        self.kg50_overlay.hide()
+        self.p_kg50.vb.sigResized.connect(self._place_kg50_overlay)
         lay.addWidget(self.plot_widget, 1)
 
         controls = QtWidgets.QHBoxLayout()
@@ -336,7 +395,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.window_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.window_slider.setRange(5, 600)
         self.window_slider.setValue(int(self._window_seconds))
-        self.window_slider.setFixedWidth(160)
+        self.window_slider.setFixedWidth(120)
         self.window_slider.valueChanged.connect(self._on_window_changed)
         controls.addWidget(self.window_slider)
         self.window_value_lbl = label(f"{int(self._window_seconds)} s", "mono")
@@ -349,7 +408,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.filter_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.filter_slider.setRange(1, 100)
         self.filter_slider.setValue(int(self._ema_alpha * 100))
-        self.filter_slider.setFixedWidth(110)
+        self.filter_slider.setFixedWidth(90)
         self.filter_slider.valueChanged.connect(self._on_filter_changed)
         controls.addWidget(self.filter_slider)
         self.filter_value_lbl = label(f"α {self._ema_alpha:.2f}", "mono")
@@ -360,6 +419,10 @@ class MainWindow(QtWidgets.QMainWindow):
         controls.addWidget(self.reset_view_btn)
         self.raw_values_btn = button("Show raw", checkable=True)
         self.raw_values_btn.toggled.connect(self._on_raw_values_toggled)
+        # Same width in both modes, so the toggle never widens the window.
+        self.raw_values_btn.setText("Show calibrated")
+        self.raw_values_btn.setFixedWidth(self.raw_values_btn.sizeHint().width())
+        self.raw_values_btn.setText("Show raw")
         controls.addWidget(self.raw_values_btn)
         lay.addLayout(controls)
         return f
@@ -508,6 +571,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calib_status_lbl = label("Calib: —", "muted")
         self.calib_status_lbl.setWordWrap(True)
         lay.addWidget(self.calib_status_lbl)
+        self.calib_channels_lbl = label("1000 kg: — · 50 kg: — · PT: —", "muted")
+        self.calib_channels_lbl.setWordWrap(True)
+        self.calib_channels_lbl.setToolTip("Channels the loaded calibration file covers; each load cell is "
+                                           "calibrated and tared on its own in the calibration window")
+        lay.addWidget(self.calib_channels_lbl)
         return f
 
     # ------------------------------------------------------------------
@@ -520,6 +588,8 @@ class MainWindow(QtWidgets.QMainWindow):
         w.board_status.connect(self.on_board_status, q)
         if hasattr(w, "gs_status"):
             w.gs_status.connect(self.on_gs_status, q)
+        if hasattr(w, "calibration_channels"):
+            w.calibration_channels.connect(self.on_calibration_channels, q)
         w.hello.connect(self.on_hello, q)
         w.ack.connect(self.on_ack, q)
         w.radio_check.connect(self.on_radio_check, q)
@@ -586,6 +656,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append("load", x, np.asarray(b["load_kg"], dtype=float))
         self._append("load_raw", x[m1], np.asarray(b["volts"], dtype=float)[m1])
         self._append("ch0", x[m0], np.asarray(b["ch0_kg"], dtype=float)[m0])
+        self._append("ch0_raw", x[m0], np.asarray(b["volts"], dtype=float)[m0])
         self._append("psi", x, np.asarray(b["psi"], dtype=float))
         self._append("iadc_raw", x, np.asarray(b["iadc"], dtype=float))
         self._dirty = True
@@ -759,47 +830,127 @@ class MainWindow(QtWidgets.QMainWindow):
             self._dirty = False
             self._redraw()
 
+    # Plot keys per mode: (series, unit, readout format, display scale). Raw
+    # load-cell volts are shown in mV (recorded in V): 0.1 uV resolution fits.
+    _PLOT_KEYS = {
+        False: {"kg50": ("ch0", "kg", ".2f", 1.0), "kg1000": ("load", "kg", ".2f", 1.0),
+                "psi": ("psi", "psi", ".1f", 1.0)},
+        True: {"kg50": ("ch0_raw", "mV", ".4f", 1e3), "kg1000": ("load_raw", "mV", ".4f", 1e3),
+               "psi": ("iadc_raw", "raw", ".0f", 1.0)},
+    }
+    STALE_S = 2.0
+
     def _redraw(self) -> None:
         w = self._window_seconds
-        lk, pk = ("load_raw", "iadc_raw") if self._show_raw else ("load", "psi")
-        lx, ly = self._src(lk).window(w)
-        px, py = self._src(pk).window(w)
-        cx, cy = self._src("ch0").window(w)
-        self.c_load.setData(lx, ly, connect="finite")
-        self.c_psi.setData(px, py, connect="finite")
-        show_ch0 = not self._show_raw and len(cy) and np.isfinite(cy).any()
-        self.c_ch0.setData(cx if show_ch0 else [], cy if show_ch0 else [], connect="finite")
-        finite = ly[np.isfinite(ly)] if len(ly) else ly
-        if len(finite):
-            peak = float(np.max(np.abs(finite)))
-            span = max(peak, 1e-6 if self._show_raw else 0.1)
-            self.p_load.setYRange(-span, span, padding=0.05)
-        xs = [a[-1] for a in (lx, px) if len(a)]
+        keys = self._PLOT_KEYS[self._show_raw]
+        data = {}
+        for k, (series, _unit, _fmt, scale) in keys.items():
+            x, y = self._src(series).window(w)
+            data[k] = (x, y * scale if scale != 1.0 else y)
+        hide50 = self._kg50_absent and not self._show_raw
+        if hide50:
+            data["kg50"] = (np.empty(0), np.empty(0))
+        self.kg50_overlay.setVisible(hide50)
+        self.c_ch0.setVisible(not hide50)
+        for curve, k in ((self.c_ch0, "kg50"), (self.c_load, "kg1000"), (self.c_psi, "psi")):
+            curve.setData(*data[k], connect="finite")
+        self._scale_y(self.p_kg50, data["kg50"][1])
+        self._scale_y(self.p_load, data["kg1000"][1])
+        xs = [a[-1] for a, _ in data.values() if len(a)]
         if xs:
             xmax = max(xs)
-            self.p_load.setXRange(xmax - w, xmax, padding=0)
-        self._update_readouts(ly, py)
+            self.p_psi.setXRange(xmax - w, xmax, padding=0)
+        self._update_readouts(data)
+        self._update_health()
 
-    def _update_readouts(self, ly: np.ndarray, py: np.ndarray) -> None:
-        unit_l, unit_p = ("V", "raw") if self._show_raw else ("kg", "psi")
-        fmt_l = ".7f" if self._show_raw else ".2f"
-        fmt_p = ".0f" if self._show_raw else ".1f"
+    def _scale_y(self, plot, y: np.ndarray) -> None:
+        """Own y range per load plot: calibrated kg symmetric about zero (the
+        zero line and the KG50 unloading stay in view), raw volts min..max."""
+        finite = y[np.isfinite(y)] if len(y) else y
+        if not len(finite):
+            return
+        if self._show_raw:
+            lo, hi = float(finite.min()), float(finite.max())
+            pad = max((hi - lo) * 0.1, 1e-3)   # mV
+            plot.setYRange(lo - pad, hi + pad, padding=0)
+        else:
+            span = max(float(np.max(np.abs(finite))), 0.1)
+            plot.setYRange(-span, span, padding=0.05)
 
+    def _update_readouts(self, data: dict) -> None:
         def stats(y):
             y = y[np.isfinite(y)] if len(y) else y
             if not len(y):
                 return None, None, None
             return float(y[-1]), float(y.max()), float(y.min())
-        cur, hi, lo = stats(ly)
-        self.load_cur.title.setText(f"LOAD ({unit_l.upper()})")
-        self.load_cur.set(_f(cur, fmt_l), "accent" if cur is not None else "muted")
-        self.load_max.set(_f(hi, fmt_l))
-        self.load_min.set(_f(lo, fmt_l))
-        cur, hi, lo = stats(py)
-        self.psi_cur.title.setText(f"{self._pt_name().upper()} ({unit_p.upper()})")
-        self.psi_cur.set(_f(cur, fmt_p), "accent" if cur is not None else "muted")
-        self.psi_max.set(_f(hi, fmt_p))
-        self.psi_min.set(_f(lo, fmt_p))
+        for key, (_, unit, fmt, _scale) in self._PLOT_KEYS[self._show_raw].items():
+            g = self.readout_groups[key]
+            cur, hi, lo = stats(data[key][1])
+            g["cur"].title.setText(f"NOW ({unit.upper()})")
+            g["cur"].set(_f(cur, fmt), "accent" if cur is not None else "muted")
+            g["max"].set(_f(hi, fmt))
+            g["min"].set(_f(lo, fmt))
+
+    def _update_health(self) -> None:
+        """Per-sensor badge: OK, NO DATA (nothing for STALE_S while other
+        channels arrive), RAILED (AD7193 input clipped), NOT CALIBRATED /
+        INVALID, NOT FITTED (no 50 kg calibration) or OFF (PT role off)."""
+        lasts = [s.last() for s in self._series.values()]
+        newest = max((x[0] for x in lasts if x is not None), default=None)
+        cal = self._cal_valid or {}
+        pt_off = self.pt_role_combo.currentData() == "off" if hasattr(self, "pt_role_combo") else False
+        spec = (("kg50", "ch0_raw", "ch0", "ch0", True), ("kg1000", "load_raw", "load", "ch1", True),
+                ("psi", "iadc_raw", "psi", "iadc", False))
+        for key, raw_key, cal_key, ch, is_ad in spec:
+            badge = self.readout_groups[key]["badge"]
+            raw, val = self._series[raw_key].last(), self._series[cal_key].last()
+            if key == "psi" and pt_off:
+                text, tone, tip = "OFF", "muted", "HTFP PT role is Off"
+            elif newest is None:
+                text, tone, tip = "—", "muted", "No samples yet"
+            elif raw is None or newest - raw[0] > self.STALE_S:
+                text, tone, tip = "NO DATA", "danger", f"No sample on this channel for {self.STALE_S:.0f} s"
+            elif is_ad and abs(raw[1]) >= AD_RAIL_V:
+                text, tone, tip = "RAILED", "danger", "AD7193 input at its limit: cell unplugged or overloaded"
+            elif key == "kg50" and self._kg50_absent:
+                text, tone, tip = "NOT FITTED", "muted", "No 50 kg (ch0) calibration loaded (GS stream: kg50_absent)"
+            elif self._cal_valid is not None and not cal.get(ch):
+                text, tone, tip = "NOT CALIBRATED", "warn", f"No {ch} calibration loaded"
+            elif val is None or not math.isfinite(val[1]):
+                text, tone, tip = "INVALID", "warn", "No calibrated value (for the 1000 kg load: 50 kg cell stale)"
+            else:
+                text, tone, tip = "OK", "ok", "Receiving, in range, calibrated"
+            if badge.text() != text:
+                self._set_badge(badge, text, tone)
+            badge.setToolTip(tip)
+
+    def _place_kg50_overlay(self, *_args) -> None:
+        """Centre the not-fitted box in the 50 kg plot area (pixel coordinates)."""
+        r = self.p_kg50.vb.rect()
+        t = self.kg50_overlay_text
+        t.setTextWidth(max(120.0, min(560.0, r.width() - 32)))
+        br = t.boundingRect()
+        w, h = br.width() + 16, br.height() + 8
+        self.kg50_overlay.setRect(0, 0, w, h)
+        t.setPos(8, 4)
+        self.kg50_overlay.setPos(r.center().x() - w / 2, r.center().y() - h / 2)
+
+    def set_kg50_absent(self, absent: bool) -> None:
+        if bool(absent) == self._kg50_absent:
+            return
+        self._kg50_absent = bool(absent)
+        self._style_load_plots()
+        self._place_kg50_overlay()
+        self._redraw()
+
+    @QtCore.pyqtSlot(object)
+    def on_calibration_channels(self, valid: dict) -> None:
+        """Which channels the loaded calibration covers (worker, on each reload)."""
+        self._cal_valid = dict(valid)
+        names = (("ch1", "1000 kg"), ("ch0", "50 kg"), ("iadc", "PT"))
+        self.calib_channels_lbl.setText(" · ".join(f"{n}: {'calibrated' if valid.get(k) else 'none'}" for k, n in names))
+        self.set_kg50_absent(not valid.get("ch0"))
+        self._redraw()
 
     def _refresh_ages(self) -> None:
         if self._status is not None and self._last_status_mono is not None:
@@ -839,11 +990,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_raw_values_toggled(self, checked: bool) -> None:
         self._show_raw = bool(checked)
         self.raw_values_btn.setText("Show calibrated" if checked else "Show raw")
-        T.style_plot(self.p_load, title="1000kg Load Cell: raw ch1" if checked else "1000kg Load Cell: Weight / Thrust",
-                     left="V" if checked else "kg")
+        self._style_load_plots()
         self._apply_pt_role_labels("")
         self._redraw()
         self._emit_ui_state()
+
+    def _style_load_plots(self) -> None:
+        raw = self._show_raw
+        t50 = "50kg Load Cell: raw ch0" + (" (not calibrated)" if self._kg50_absent else "") if raw else "50kg Load Cell"
+        T.style_plot(self.p_kg50, title=t50, left="mV" if raw else "kg")
+        T.style_plot(self.p_load, title="1000kg Load Cell: raw ch1" if raw else "1000kg Load Cell: Weight / Thrust",
+                     left="mV" if raw else "kg")
 
     def _clear(self) -> None:
         for d in (self._series, self._flt):
@@ -931,6 +1088,8 @@ class MainWindow(QtWidgets.QMainWindow):
         raw = getattr(self, "_show_raw", False)
         T.style_plot(self.p_psi, title=f"{self._pt_name()}: raw" if raw else self._pt_name(),
                      left="counts" if raw else "psi", bottom="time (s)")
+        if hasattr(self, "readout_groups"):
+            self.readout_groups["psi"]["name"].setText(self._pt_name().upper())
 
     def _on_apply_fs(self) -> None:
         fs = int(self.fs_spin.value())

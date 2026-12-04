@@ -219,6 +219,181 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("No new samples", result["e"])
         cw.close()
 
+    # -- live plots: 50 kg, 1000 kg and PT -----------------------------------
+    def calibrate_kg50(self):
+        """Give the loaded file a 50 kg (ch0) calibration and reload it."""
+        import calibration as C
+        cfg = C.load_file(self.cal_path)
+        C.set_manual_linear(cfg, "ch0", 7600.0, 0.0)
+        C.set_zero_raw(cfg, "ch0", 0.00031, False)
+        self.cal_path.write_text(json.dumps(cfg))
+        self.win._reload_calibration_from_file()
+        self.assertTrue(self.pump(3, lambda: not self.win._kg50_absent))
+
+    def test_three_x_linked_plots_with_own_readouts(self):
+        import pyqtgraph as pg
+        win = self.win
+        self.assertEqual(win.plots, (win.p_kg50, win.p_load, win.p_psi))
+        for p in (win.p_kg50, win.p_load):
+            self.assertIs(p.vb.linkedView(pg.ViewBox.XAxis), win.p_psi.vb)
+        self.assertIn(">50kg Load Cell<", win.p_kg50.titleLabel.text)
+        self.assertIn(">1000kg Load Cell: Weight / Thrust<", win.p_load.titleLabel.text)
+        self.assertIn(">Tank Pressure<", win.p_psi.titleLabel.text)
+        self.assertIs(win.c_ch0.getViewBox(), win.p_kg50.vb)   # the 50 kg curve is no longer on the 1000 kg plot
+        self.assertIs(win.c_load.getViewBox(), win.p_load.vb)
+        # Panning one plot in time moves the others.
+        win.p_kg50.setXRange(100, 110, padding=0)
+        self.app.processEvents()
+        self.assertAlmostEqual(win.p_load.viewRange()[0][0], 100, places=3)
+        self.assertAlmostEqual(win.p_psi.viewRange()[0][0], 100, places=3)
+
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.calibrate_kg50()
+        self.assertTrue(self.pump(3, lambda: win._series["ch0"].n > 300 and win.kg50_cur.value.text() != "—"))
+        self.pump(0.2)
+        self.assertFalse(win.kg50_overlay.isVisible())
+        self.assertTrue(win.c_ch0.isVisible())
+        self.assertEqual(win.calib_channels_lbl.text(), "1000 kg: calibrated · 50 kg: calibrated · PT: calibrated")
+        for g, unit in ((win.readout_groups["kg50"], "KG"), (win.readout_groups["kg1000"], "KG"),
+                        (win.readout_groups["psi"], "PSI")):
+            self.assertEqual(g["cur"].title.text(), f"NOW ({unit})")
+            cur, hi, lo = (float(g[k].value.text()) for k in ("cur", "max", "min"))
+            self.assertLessEqual(lo, cur)
+            self.assertLessEqual(cur, hi)
+            self.assertEqual(g["badge"].text(), "OK")
+        self.assertLess(abs(float(win.kg50_cur.value.text())), 0.5)   # sim ch0 sits at its tare
+        self.assertGreater(float(win.psi_cur.value.text()), 500)       # not the load cells' numbers
+        # Each load plot scales its own y range around its own data.
+        span50 = win.p_kg50.viewRange()[1]
+        span1000 = win.p_load.viewRange()[1]
+        self.assertNotEqual(span50, span1000)
+
+    def test_raw_toggle_maps_each_plot_to_its_own_channel(self):
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.calibrate_kg50()
+        self.assertTrue(self.pump(3, lambda: win._series["ch0_raw"].n > 300 and win._series["load_raw"].n > 300))
+        win.raw_values_btn.setChecked(True)
+        self.pump(0.3)
+        win._redraw()
+        self.assertEqual(win.raw_values_btn.text(), "Show calibrated")
+        self.assertIn(">50kg Load Cell: raw ch0<", win.p_kg50.titleLabel.text)
+        self.assertIn(">1000kg Load Cell: raw ch1<", win.p_load.titleLabel.text)
+        self.assertIn(">Tank Pressure: raw<", win.p_psi.titleLabel.text)
+        for p, unit in ((win.p_kg50, "mV"), (win.p_load, "mV"), (win.p_psi, "counts")):
+            self.assertIn(f">{unit}<", p.getAxis("left").labelText)
+        # Sim: ch0 sits near +0.31 mV, ch1 near -0.125 mV (its zero).
+        y50, y1000 = win.c_ch0.yData, win.c_load.yData
+        self.assertAlmostEqual(float(y50[-1]), win._series["ch0_raw"].last()[1] * 1e3, places=6)
+        self.assertAlmostEqual(float(y1000[-1]), win._series["load_raw"].last()[1] * 1e3, places=6)
+        self.assertAlmostEqual(float(y50.mean()), 0.31, delta=0.02)
+        self.assertAlmostEqual(float(y1000.mean()), -0.125, delta=0.02)
+        self.assertEqual(win.kg50_cur.title.text(), "NOW (MV)")
+        self.assertEqual(win.load_cur.title.text(), "NOW (MV)")
+        self.assertEqual(win.psi_cur.title.text(), "NOW (RAW)")
+        self.assertAlmostEqual(float(win.kg50_cur.value.text()), 0.31, delta=0.02)
+        self.assertAlmostEqual(float(win.load_cur.value.text()), -0.125, delta=0.02)
+        win.raw_values_btn.setChecked(False)
+        self.pump(0.2)
+        self.assertIn(">50kg Load Cell<", win.p_kg50.titleLabel.text)
+        self.assertIn(">kg<", win.p_kg50.getAxis("left").labelText)
+        self.assertEqual(win.kg50_cur.title.text(), "NOW (KG)")
+
+    def test_kg50_absent_shows_not_fitted(self):
+        win = self.win
+        # The fixture calibration has no ch0: the GS stream would say kg50_absent.
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.assertFalse(self.worker._cal.ch0.valid)
+        self.assertTrue(self.pump(3, lambda: win._kg50_absent and win._series["ch0_raw"].n > 100))
+        self.pump(0.2)
+        self.assertTrue(win.kg50_overlay.isVisible())
+        self.assertIn("50 kg cell not fitted", win.kg50_overlay_text.toPlainText())
+        self.assertFalse(win.c_ch0.isVisible())
+        self.assertEqual(len(win.c_ch0.yData if win.c_ch0.yData is not None else []), 0)
+        for m in (win.kg50_cur, win.kg50_max, win.kg50_min):
+            self.assertEqual(m.value.text(), "—")
+        self.assertEqual(win.kg50_badge.text(), "NOT FITTED")
+        self.assertEqual(win.load_badge.text(), "OK")             # the 1000 kg cell is unaffected
+        self.assertNotEqual(win.load_cur.value.text(), "—")
+        self.assertIn("50 kg: none", win.calib_channels_lbl.text())
+        # The box sits inside the 50 kg plot area.
+        vb = win.p_kg50.vb.sceneBoundingRect()
+        box = win.kg50_overlay.sceneBoundingRect()
+        self.assertTrue(vb.contains(box), (vb, box))
+        # Show raw still plots ch0 volts (to check a fitted, uncalibrated cell).
+        win.raw_values_btn.setChecked(True)
+        self.pump(0.2)
+        self.assertFalse(win.kg50_overlay.isVisible())
+        self.assertGreater(len(win.c_ch0.yData), 0)
+        self.assertIn("raw ch0 (not calibrated)", win.p_kg50.titleLabel.text)
+        win.raw_values_btn.setChecked(False)
+        # Calibrating the 50 kg cell clears the state.
+        self.calibrate_kg50()
+        self.pump(0.2)
+        self.assertFalse(win.kg50_overlay.isVisible())
+        self.assertTrue(win.c_ch0.isVisible())
+
+    def test_no_overlap_at_stand_window_sizes(self):
+        """main.py opens 1500x940 (then maximised); 1440x900 is the smallest
+        laptop screen it must fit. Readouts, titles and axes must not overlap
+        and readout values must not be clipped, in both modes."""
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.calibrate_kg50()
+        worst = {False: ("-1234.56", "-1234.56", "-12345.6"), True: ("-25.8000", "-25.8000", "4095")}
+        for w, h in ((1500, 940), (1440, 900)):
+            for raw in (False, True):
+                with self.subTest(size=(w, h), raw=raw):
+                    win.raw_values_btn.setChecked(raw)
+                    win.resize(w, h)
+                    self.pump(0.3)
+                    win._frame_timer.stop()   # keep the worst-case texts below on screen
+                    self.assertEqual((win.width(), win.height()), (w, h))   # nothing forces it wider
+                    for key, text in zip(("kg50", "kg1000", "psi"), worst[raw]):
+                        win.readout_groups[key]["cur"].set(text)
+                    self.app.processEvents()
+                    self.assert_no_overlap()
+                    win._frame_timer.start()
+
+    def assert_no_overlap(self):
+        from PyQt6 import QtCore
+        win = self.win
+
+        def rect(wd):
+            return QtCore.QRect(wd.mapTo(win, QtCore.QPoint(0, 0)), wd.size())
+        boxes = []
+        for g in win.readout_groups.values():
+            for k in ("name", "badge", "cur", "max", "min"):
+                wd = g[k]
+                boxes.append((k, rect(wd)))
+                lbls = [wd] if k in ("name", "badge") else [wd.title, wd.value]
+                for lab in lbls:
+                    need = lab.fontMetrics().horizontalAdvance(lab.text())
+                    self.assertLessEqual(need, lab.contentsRect().width() + 1, f"clipped: {lab.text()!r}")
+        for i, (a, ra) in enumerate(boxes):
+            for b, rb in boxes[i + 1:]:
+                self.assertFalse(ra.intersects(rb), f"{a} {ra} overlaps {b} {rb}")
+        # Readouts above the plots, plots above the controls.
+        pw = rect(win.plot_widget)
+        self.assertLessEqual(max(r.bottom() for _, r in boxes), pw.top())
+        self.assertLessEqual(pw.bottom(), rect(win.pause_btn).top())
+        def area(item):  # layout rect in the scene (an axis's bounding rect also spans its grid lines)
+            return item.mapRectToScene(item.rect())
+        items = []
+        for name, p in zip(("kg50", "kg1000", "psi"), win.plots):
+            vb = area(p.vb)
+            self.assertGreaterEqual(vb.height(), 50, f"{name} plot too short")
+            items += [(f"{name} title", area(p.titleLabel)), (f"{name} view", vb),
+                      (f"{name} left axis", area(p.getAxis("left")))]
+        items.append(("time axis", area(win.p_psi.getAxis("bottom"))))
+        for i, (a, ra) in enumerate(items):
+            for b, rb in items[i + 1:]:
+                inter = ra.intersected(rb)
+                # Neighbouring items may share an edge pixel; nothing more.
+                self.assertTrue(inter.width() <= 1 or inter.height() <= 1, f"{a} {ra} overlaps {b} {rb}")
+        lefts = {round(p.vb.sceneBoundingRect().left()) for p in win.plots}
+        self.assertEqual(len(lefts), 1, "time axes not aligned")
+
 
 if __name__ == "__main__":
     unittest.main()
