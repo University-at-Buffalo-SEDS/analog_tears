@@ -534,8 +534,14 @@ class RadioWorker(QtCore.QThread):
         ch0_fault, ch1_fault, pt_fault = (health.faulted(c) for c in ("ch0", "ch1", "pt"))
         # A faulted 50 kg cell counts as not fitted: kg50_absent, load = kg1000.
         ch0_absent = not cal.ch0.valid or ch0_fault
+        # The GS batch flags (htfp-live-ingest.md): an uncalibrated or faulted
+        # 1000 kg cell is kg1000_absent, a faulted PT pressure_absent.
+        ch1_absent = not cal.ch1.valid or ch1_fault
+        pt_absent = pt_fault and self._tank_pt
         if self._gs is not None:
             self._gs.kg50_absent = ch0_absent
+            self._gs.kg1000_absent = ch1_absent
+            self._gs.pressure_absent = pt_absent
         live: list[gs_link.LiveSample] = []
         thrust = self._thrust
         nan = float("nan")
@@ -560,13 +566,15 @@ class RadioWorker(QtCore.QThread):
             psi = cal.iadc(s.iadc) if s.iadc is not None and not (pt_fault or pt_bad[i]) else nan
             source = "network" if network and s.synced else "local"
             line = rows.line(s, load, psi, state, outputs, kg1000, kg50, source)
-            # Without a calibrated 50 kg cell the batch says kg50_absent and
-            # load = kg1000 (htfp-live-ingest.md section 1); a calibrated cell
-            # gone stale (kg50 NaN) is not sent. A faulted PT sends no psi.
-            if (source == "network" and s.channel == 1 and math.isfinite(load)
-                    and (ch0_absent or math.isfinite(kg50))):
-                live.append(gs_link.LiveSample(int(t_ms), kg1000, None if ch0_absent else kg50, load,
-                                               psi if self._tank_pt and math.isfinite(psi) else None))
+            # One live sample per ch1 conversion. An absent channel (no
+            # calibration, or in fault) sends no field and the batch says so;
+            # any other value that is not finite (a single railed reading, a
+            # stale 50 kg cell) is left out of the sample, the rest still goes.
+            if source == "network" and s.channel == 1:
+                live.append(gs_link.LiveSample(
+                    int(t_ms), None if ch1_absent else kg1000, None if ch0_absent else kg50,
+                    None if ch1_absent else load, psi if self._tank_pt and not pt_absent else None,
+                    kg1000_absent=ch1_absent, pressure_absent=pt_absent, kg50_absent=ch0_absent))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:

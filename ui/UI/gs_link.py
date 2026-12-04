@@ -9,6 +9,12 @@ One background thread (GsClient) does all GS traffic:
   queued since the last batch (an empty batch is a heartbeat). Needs a token
   with upload_board_data (a board data upload token, gsu1.…). Resends after
   429/503 are safe: the GS drops everything at or before last_accepted_utc_ms.
+* Absent channels: every batch says kg50_absent, kg1000_absent and
+  pressure_absent (the channel has no calibration or is in fault); an absent
+  channel's fields are left out of every sample, as is any value that is not
+  finite (the rest of the sample still goes). A batch never mixes flag
+  states. Fields the station reports nulled as out of range
+  (<field>_out_of_range) show in the status.
 * Launch clock: every ingest reply carries launch_clock and t0_utc_ms. Without
   an upload token, GET /api/launch_clock (view_data token) is polled instead.
 * Network time: every reply carries server_utc_ms; with the request's round
@@ -38,6 +44,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import ssl
 import threading
@@ -57,6 +64,7 @@ CLOCK_SAMPLES = 10
 STREAMING_HOLD_MS = 2000.0        # "streaming" while a batch with samples went out this recently
 SETTLE_S = 20.0                  # rows count as network time this long after the clock first synced
 STREAM_CONFLICT_RETRY_MS = 2000.0
+NULLED_HOLD_MS = 3000.0           # show "station nulled: …" this long after a reply reported it
 
 log = logging.getLogger("htfp.gs")
 
@@ -320,11 +328,45 @@ class GsConfig:
 
 @dataclass
 class LiveSample:
+    """One live sample. A None or non-finite value is left out of the
+    sample; the absent flags say a channel has no value at all (no
+    calibration, or in fault) and become the batch's kg50_absent /
+    kg1000_absent / pressure_absent."""
     utc_ms: int
-    kg1000: float
+    kg1000: Optional[float]
     kg50: Optional[float]   # None: no calibrated 50 kg cell (batch says kg50_absent)
-    load_kg: float
+    load_kg: Optional[float]
     pressure_psi: Optional[float]   # the HTFP PT, sent as tank_psi or chamber_psi by its role
+    kg1000_absent: bool = False     # ch1 uncalibrated or in fault: no kg1000, no load_kg
+    pressure_absent: bool = False   # the PT in fault: no tank_psi / chamber_psi
+    kg50_absent: Optional[bool] = None   # None: absent iff kg50 is None
+
+    def absent(self) -> tuple[bool, bool, bool]:
+        """(kg50_absent, kg1000_absent, pressure_absent)"""
+        k50 = self.kg50 is None if self.kg50_absent is None else self.kg50_absent
+        return bool(k50), bool(self.kg1000_absent), bool(self.pressure_absent)
+
+
+def _finite(v: Optional[float]) -> bool:
+    return v is not None and math.isfinite(v)
+
+
+def nulled_fields(reply: dict) -> list[str]:
+    """Fields the station nulled as out of range in this reply: counters
+    `<field>_out_of_range` > 0 and `flags` entries `<field>_out_of_range`
+    (the aggregate `out_of_range` count is not a field). Unknown flags are
+    ignored."""
+    names = set()
+    for k, v in (reply or {}).items():
+        if (k.endswith("_out_of_range") and isinstance(v, (int, float)) and not isinstance(v, bool)
+                and v > 0):
+            names.add(k[: -len("_out_of_range")])
+    flags = (reply or {}).get("flags")
+    if isinstance(flags, list):
+        for f in flags:
+            if isinstance(f, str) and f.endswith("_out_of_range"):
+                names.add(f[: -len("_out_of_range")])
+    return sorted(n for n in names if n)
 
 
 class GsClient(threading.Thread):
@@ -354,7 +396,12 @@ class GsClient(threading.Thread):
         self._live: deque[LiveSample] = deque(maxlen=BUFFER_SAMPLES)
         self._last_queued_ms = -1
         self._pressure_role = "ox_tank"
+        # Batch flags for an empty batch (a heartbeat); a batch with samples
+        # takes them from its samples (LiveSample.absent()).
         self.kg50_absent = False
+        self.kg1000_absent = False
+        self.pressure_absent = False
+        self._nulled: dict[str, float] = {}     # field -> host ms the station last nulled it
         self.stream_id = stream_id or f"htfp-{int(host_ms())}"
         self._seq = 0
         self._uploads: deque[tuple[Path, float]] = deque()  # (path, not before host ms)
@@ -395,6 +442,8 @@ class GsClient(threading.Thread):
             return
         with self._lock:
             for s in samples:
+                if len(self._sample_json(s, self._pressure_role)) == 1:
+                    continue                         # nothing but the time: no channel has a value
                 if s.utc_ms > self._last_queued_ms:  # strictly increasing ms
                     self._live.append(s)
                     self._last_queued_ms = s.utc_ms
@@ -453,10 +502,21 @@ class GsClient(threading.Thread):
     def _post_live(self) -> None:
         with self._lock:
             batch = list(self._live)[:MAX_BATCH] if self.clock.valid else []
+        # One set of absent flags per batch: a batch ends where a channel's
+        # absence changes (the rest goes in the next one).
+        if batch:
+            flags = batch[0].absent()
+            n = next((i for i, s in enumerate(batch) if s.absent() != flags), len(batch))
+            batch = batch[:n]
+        else:
+            flags = (bool(self.kg50_absent), bool(self.kg1000_absent), bool(self.pressure_absent))
+        kg50_absent, kg1000_absent, pressure_absent = flags
         self._seq += 1
         body = {"schema": SCHEMA, "source": "HTFP", "stream_id": self.stream_id, "seq": self._seq,
                 "tank_pressure_disabled": self.tank_pressure_disabled,
-                "kg50_absent": bool(self.kg50_absent),
+                "kg50_absent": kg50_absent,
+                "kg1000_absent": kg1000_absent,
+                "pressure_absent": pressure_absent and self._pressure_role != "off",
                 "samples": [self._sample_json(s, self._pressure_role) for s in batch]}
         if self._pressure_role == "chamber":
             # Only when needed: stations before pressure_role refuse unknown
@@ -500,7 +560,9 @@ class GsClient(threading.Thread):
                 self._last_samples_ms = t_recv
             recent = (self._last_samples_ms is not None
                       and t_recv - self._last_samples_ms <= STREAMING_HOLD_MS)
-            self._set_status(True, "streaming" if recent else self._connected_label())
+            for f in nulled_fields(reply):
+                self._nulled[f] = t_recv
+            self._set_status(True, ("streaming" if recent else self._connected_label()) + self._nulled_note(t_recv))
         elif status == 409 and code == "clock_skew":
             # Our clock is off: drop what was sent with it, resync from this reply.
             with self._lock:
@@ -528,12 +590,25 @@ class GsClient(threading.Thread):
         else:
             self._set_status(False, f"HTTP {status}")
 
+    def _nulled_note(self, now_ms: float) -> str:
+        """'; station nulled: KG1000 out of range' while a recent reply said so."""
+        names = [f.upper() for f, t in sorted(self._nulled.items()) if now_ms - t <= NULLED_HOLD_MS]
+        return f"; station nulled: {', '.join(names)} out of range" if names else ""
+
     @staticmethod
     def _sample_json(s: LiveSample, role: str = "ox_tank") -> dict:
-        d = {"utc_ms": int(s.utc_ms), "kg1000": round(s.kg1000, 4), "load_kg": round(s.load_kg, 4)}
-        if s.kg50 is not None:
+        """A sample as the contract has it: an absent channel's fields are
+        left out, so is any value that is None or not finite."""
+        kg50_absent, kg1000_absent, pressure_absent = s.absent()
+        d = {"utc_ms": int(s.utc_ms)}
+        if not kg1000_absent:
+            if _finite(s.kg1000):
+                d["kg1000"] = round(s.kg1000, 4)
+            if _finite(s.load_kg):
+                d["load_kg"] = round(s.load_kg, 4)
+        if not kg50_absent and _finite(s.kg50):
             d["kg50"] = round(s.kg50, 4)
-        if s.pressure_psi is not None and role != "off":
+        if not pressure_absent and _finite(s.pressure_psi) and role != "off":
             d["chamber_psi" if role == "chamber" else "tank_psi"] = round(s.pressure_psi, 3)
         return d
 

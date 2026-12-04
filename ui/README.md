@@ -382,10 +382,26 @@ Tokens are never logged.
   `kg50`, so `load_kg` = 1000 kg cell. The SD launch file then says
   `kg50_absent=1` on its format line, does not declare `kg50_v` in its
   `# seds-sd-records` and `# channel=` lines, and has no `kg50_v` rows.
-- **A channel in fault** (Live plots › No sensor / fault) never sends a value.
-  A faulted 50 kg cell is sent as `kg50_absent`. While the 1000 kg cell is in
-  fault (or a reading is at the rail) no live sample is sent, because every
-  sample needs `kg1000` and `load_kg`; a faulted PT's samples leave out
-  `tank_psi` / `chamber_psi` (the GS counts them as missing). The SD launch
-  file has no `kg1000_v` / `load_kg` rows for those readings (PT rows stay),
-  as their calibrated columns are empty.
+- **Absent channels.** Every batch carries three flags: `kg50_absent` (no
+  calibrated 50 kg cell, or it is in fault), `kg1000_absent` (no calibrated
+  1000 kg cell, or it is in fault) and `pressure_absent` (the PT is in fault;
+  false with the PT role Off, which is `tank_pressure_disabled`). An absent
+  channel's fields are left out of every sample of that batch: `kg50`;
+  `kg1000` and `load_kg`; `tank_psi` / `chamber_psi`. A batch never mixes
+  flag states: it ends where a channel's absence changes and the rest goes in
+  the next one. A heartbeat carries the current flags. With both cells absent
+  the stream is PT only; a sample with no value at all (both cells absent and
+  the PT off or faulted) is not sent.
+- **One bad value never costs the sample.** One sample goes per ch1
+  conversion; a value that is not finite (a single reading at the rail before
+  the fault qualifies, a stale 50 kg cell) is left out of that sample and the
+  other fields still go. No value of a channel in fault is ever sent (Live
+  plots › No sensor / fault).
+- **Station nulled.** When a reply reports fields it nulled as out of range
+  (`kg1000_out_of_range`, `kg50_out_of_range`, `psi_out_of_range`,
+  `load_out_of_range` counters, or the same names in `flags`), the GS status
+  says e.g. *streaming; station nulled: KG1000 out of range* for 3 s after
+  the last such reply. Unknown flags are ignored.
+- **SD launch file** rows written while a channel was in fault have empty
+  calibrated columns, so the export has no `kg1000_v` / `load_kg` (or
+  `kg50_v`, or PT) rows for them; the header is unchanged.

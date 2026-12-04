@@ -21,6 +21,8 @@ import recording as R  # noqa: E402
 from thrust_load import ThrustLoad  # noqa: E402
 
 FIX = ROOT / "tests" / "fixtures" / "gs"
+# Batch flags newer than the copied GS fixtures (kg1000_absent, pressure_absent).
+ABSENT_FLAGS = {"kg1000_absent", "pressure_absent"}
 
 
 class Clock(unittest.TestCase):
@@ -149,7 +151,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "duplicates": len(req["samples"]) - len(acc), "out_of_range": 0,
                                     "last_accepted_utc_ms": gs.last_ms, "server_utc_ms": now,
                                     "launch_clock": lc, "t0_utc_ms": t0,
-                                    "tank_pressure_source": {"source": "valve_board", "reason": "healthy"}})
+                                    "tank_pressure_source": {"source": "valve_board", "reason": "healthy"},
+                                    **getattr(gs, "extra_reply", {})})
         if self.path.startswith("/api/board_sd/uploads?filename="):
             assert self.headers.get("Content-Type") == "text/csv"
             gs.uploads.append((self.path.split("=", 1)[1], body))
@@ -232,6 +235,95 @@ class Client(unittest.TestCase):
         self.assertTrue(b["kg50_absent"])
         self.assertEqual(b["samples"], [{"utc_ms": t, "kg1000": 12.0, "load_kg": 12.0}])
 
+    def test_kg1000_absent_batches_carry_no_kg1000_or_load(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, None, 5.0, None, 600.0, kg1000_absent=True) for i in range(3)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertTrue(b["kg1000_absent"])
+        self.assertFalse(b["kg50_absent"])
+        self.assertFalse(b["pressure_absent"])
+        self.assertEqual(b["samples"], [{"utc_ms": t + i, "kg50": 5.0, "tank_psi": 600.0} for i in range(3)])
+        # Even a value handed in anyway is not sent for an absent channel.
+        self.c.queue_samples([G.LiveSample(t + 5, 4075.0, 5.0, 4075.0, 600.0, kg1000_absent=True)])
+        self.c.step()
+        self.assertEqual(self.gs.batches[-1]["samples"], [{"utc_ms": t + 5, "kg50": 5.0, "tank_psi": 600.0}])
+
+    def test_both_cells_absent_is_a_pt_only_stream(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.pressure_role = "chamber"
+        self.c.queue_samples([G.LiveSample(t, None, None, None, 14.2, kg1000_absent=True)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual((b["kg50_absent"], b["kg1000_absent"], b["pressure_absent"]), (True, True, False))
+        self.assertEqual(b["samples"], [{"utc_ms": t, "chamber_psi": 14.2}])
+        # Nothing but the time (PT off): not queued at all.
+        self.c.pressure_role = "off"
+        self.c.queue_samples([G.LiveSample(t + 1, None, None, None, None, kg1000_absent=True)])
+        self.c.step()
+        self.assertEqual(self.gs.batches[-1]["samples"], [])
+
+    def test_pressure_absent_and_normal_batches(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.5, None, pressure_absent=True)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual((b["kg50_absent"], b["kg1000_absent"], b["pressure_absent"]), (False, False, True))
+        self.assertEqual(b["samples"], [{"utc_ms": t, "kg1000": 1.0, "kg50": 5.0, "load_kg": 1.5}])
+        self.c.queue_samples([G.LiveSample(t + 1, 1.0, 5.0, 1.5, 600.0)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual((b["kg50_absent"], b["kg1000_absent"], b["pressure_absent"]), (False, False, False))
+        self.assertEqual(b["samples"], [{"utc_ms": t + 1, "kg1000": 1.0, "kg50": 5.0, "load_kg": 1.5,
+                                         "tank_psi": 600.0}])
+
+    def test_a_bad_value_drops_only_that_field(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, float("nan"), 5.0, float("nan"), 600.0),
+                              G.LiveSample(t + 1, 1.0, None, 1.0, float("inf"), kg50_absent=False)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual(b["samples"], [{"utc_ms": t, "kg50": 5.0, "tank_psi": 600.0},
+                                        {"utc_ms": t + 1, "kg1000": 1.0, "load_kg": 1.0}])
+        self.assertFalse(b["kg1000_absent"])
+
+    def test_a_batch_ends_where_a_channel_goes_absent(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0),
+                              G.LiveSample(t + 1, 2.0, 5.0, 2.0, 600.0),
+                              G.LiveSample(t + 2, None, 5.0, None, 600.0, kg1000_absent=True)])
+        self.c.step()
+        self.c.step()
+        b1, b2 = self.gs.batches[-2:]
+        self.assertEqual((b1["kg1000_absent"], [s["utc_ms"] for s in b1["samples"]]), (False, [t, t + 1]))
+        self.assertEqual((b2["kg1000_absent"], [s["utc_ms"] for s in b2["samples"]]), (True, [t + 2]))
+        # A heartbeat takes the flags the worker set.
+        self.c.kg1000_absent = True
+        self.c.pressure_absent = True
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertEqual((b["samples"], b["kg1000_absent"], b["pressure_absent"]), ([], True, True))
+
+    def test_station_nulled_fields_show_in_the_status(self):
+        self.assertEqual(G.nulled_fields({"out_of_range": 3, "kg1000_out_of_range": 3, "kg50_out_of_range": 0,
+                                          "flags": ["psi_out_of_range", "something_new", 7]}), ["kg1000", "psi"])
+        self.assertEqual(G.nulled_fields({"flags": None, "kg1000_out_of_range": True}), [])
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.gs.extra_reply = {"kg1000_out_of_range": 1, "flags": ["kg1000_out_of_range", "brand_new_flag"]}
+        self.c.queue_samples([G.LiveSample(t, 4075.0, 5.0, 4075.0, 600.0)])
+        self.c.step()
+        self.assertEqual(self.c.status["label"], "streaming; station nulled: KG1000 out of range")
+        self.gs.extra_reply = {}
+        self.c._nulled = {k: v - G.NULLED_HOLD_MS - 1 for k, v in self.c._nulled.items()}
+        self.c.step()
+        self.assertEqual(self.c.status["label"], "streaming")
+
     def test_request_uses_only_contract_fields(self):
         fx = json.loads((FIX / "htfp-live-request.json").read_text())
         self.c.step()
@@ -239,7 +331,7 @@ class Client(unittest.TestCase):
         self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0)])
         self.c.step()
         b = self.gs.batches[-1]
-        self.assertLessEqual(set(b) - {"samples"}, set(fx))   # ox_tank: no pressure_role, old stations accept it
+        self.assertLessEqual(set(b) - {"samples"} - ABSENT_FLAGS, set(fx))   # ox_tank: no pressure_role
         self.assertLessEqual(set(b["samples"][0]), set(fx["samples"][0]) | {"tank_psi", "kg50"})
 
     def test_chamber_and_off_batches_match_the_gs_fixtures(self):
@@ -252,7 +344,7 @@ class Client(unittest.TestCase):
             self.c.queue_samples([G.LiveSample(t, 0.42, 7.95, 0.42, 14.2)])
             self.c.step()
             b = self.gs.batches[-1]
-            self.assertEqual(set(b), set(fx), role)
+            self.assertEqual(set(b) - ABSENT_FLAGS, set(fx) - ABSENT_FLAGS, role)
             for k in ("pressure_role", "tank_pressure_disabled", "kg50_absent", "schema", "source"):
                 self.assertEqual(b.get(k), fx.get(k), (role, k))
             self.assertEqual(set(b["samples"][0]), set(fx["samples"][0]), role)

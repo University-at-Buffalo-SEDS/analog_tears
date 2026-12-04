@@ -255,6 +255,64 @@ class WorkerFaults(unittest.TestCase):
         self.assertTrue(math.isfinite(batch["load_kg"][-1]))
 
 
+    def test_sd_launch_file_of_a_faulted_ch1(self):
+        """The GS SD export of rows written while ch1 was in fault: no
+        kg1000_v / load_kg rows for them (never 4075 kg), the PT rows stay."""
+        import gs_sd_export as X
+        import recording as R
+        self.run_blocks(1.0, ch1_code=0)
+        d = Path(self.dir.name)
+        src = d / "launch.csv"
+        lines = [ln for _, ln, _ in list(self.w._recent)]
+        with_net = [ln.replace(",local,", ",network,") for ln in lines]
+        src.write_text(R.CSV_HEADER_LINE + "".join(with_net))
+        out = X.export(src, out_dir=d / "gs")
+        body = [ln for ln in out.read_text().splitlines() if not ln.startswith("#")][1:]
+        sensors = {ln.split(",")[2] for ln in body}
+        faulted_from = 600_000                        # qualified after ~0.5 s
+        late = [ln for ln in body if int(ln.split(",")[10]) > faulted_from]
+        self.assertFalse(any(",kg1000_v," in ln or ",load_kg," in ln for ln in late))
+        self.assertTrue(any(",tank_pressure_v," in ln for ln in late))
+        self.assertIn("kg50_v", sensors)
+        self.assertFalse(any(",kg1000_v," in ln and float(ln.split(",")[3]) > 1500 for ln in body))
+
+    def test_live_samples_for_a_faulted_ch1_and_pt(self):
+        import gs_link as G
+
+        class StubGs:
+            kg50_absent = kg1000_absent = pressure_absent = False
+
+            def __init__(self):
+                self.queued = []
+                self.clock = type("Clock", (), {"settled": lambda self, s: True})()
+
+            def queue_samples(self, samples):
+                self.queued += samples
+        gs = self.w._gs = StubGs()
+        orig = L.block_samples
+
+        def synced(block, tmap, host):
+            out = orig(block, tmap, host)
+            for x in out:
+                x.synced = True
+            return out
+        L.block_samples = synced
+        try:
+            _, t = self.run_blocks(0.3, ch1_code=0)          # railed, not yet qualified
+            self.assertFalse(gs.kg1000_absent)
+            early = [G.GsClient._sample_json(x) for x in gs.queued]
+            self.assertTrue(early and all("kg1000" not in d and "load_kg" not in d for d in early))
+            self.assertTrue(all("tank_psi" in d and "kg50" in d for d in early[5:]))   # the rest still goes
+            gs.queued.clear()
+            self.run_blocks(1.0, ch1_code=0, t0=t)
+            self.assertTrue(gs.kg1000_absent)
+            last = gs.queued[-1]
+            self.assertEqual(last.absent(), (False, True, False))
+            self.assertEqual(set(G.GsClient._sample_json(last)), {"utc_ms", "kg50", "tank_psi"})
+        finally:
+            L.block_samples = orig
+
+
 def main_batch():
     import main
     return main._new_batch()
