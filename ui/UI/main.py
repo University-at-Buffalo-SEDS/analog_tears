@@ -31,6 +31,7 @@ import gs_link
 import gs_pairing
 import ui_settings
 import gs_sd_export
+import sensor_fault
 from thrust_load import ThrustLoad
 from link import LinkDecoder
 from radio import Radio, is_sim_port
@@ -65,8 +66,9 @@ class RadioWorker(QtCore.QThread):
     status = QtCore.pyqtSignal(str)
     link_state = QtCore.pyqtSignal(bool)
     calibration_status = QtCore.pyqtSignal(bool, str)
-    # {"ch1": bool, "ch0": bool, "iadc": bool}: which channels the loaded
-    # calibration covers. ch0 False is what the GS stream sends as kg50_absent.
+    # {"ch1": bool, "ch0": bool, "iadc": bool, "pt_needs_zero": bool}: which
+    # channels the loaded calibration covers (ch0 False: the GS stream's
+    # kg50_absent) and whether the PT calibration was never zeroed at ambient.
     calibration_channels = QtCore.pyqtSignal(object)
 
     ACK_GUARD_SECONDS = 0.5
@@ -116,6 +118,10 @@ class RadioWorker(QtCore.QThread):
         self._last_upload: Optional[dict] = None
         # The 1000 kg load with the KG50 unloading (the GS definition).
         self._thrust = ThrustLoad()
+        # Per-channel fault detection (sensor_fault.py): a faulted channel's
+        # calibrated values are not recorded or sent, the UI shows "No sensor".
+        self._health = sensor_fault.SensorHealth()
+        self._ch1_bad = False      # the newest ch1 conversion was railed / in error
         self._last_sample_ms: Optional[float] = None
         self._firmware = ""
         # commands
@@ -237,6 +243,8 @@ class RadioWorker(QtCore.QThread):
                     self.status.emit(text)
                 elif kind == "pt_role":
                     self._pt_role = msg[1]
+                    if msg[1] == "off":
+                        self._health.reset_pt()
                     if self._gs is not None:
                         self._gs.pressure_role = msg[1]
                     self._tank_pt_sent_at = 0.0
@@ -274,8 +282,12 @@ class RadioWorker(QtCore.QThread):
         self._cal = Calibration.load(self._calibration_path)
         ok = self._cal.loaded
         self.calibration_status.emit(ok, str(self._calibration_path))
+        needs_zero = sensor_fault.pt_needs_zero(self._cal.iadc)
         self.calibration_channels.emit({"ch1": self._cal.ch1.valid, "ch0": self._cal.ch0.valid,
-                                        "iadc": self._cal.iadc.valid})
+                                        "iadc": self._cal.iadc.valid, "pt_needs_zero": needs_zero})
+        if needs_zero:
+            self.status.emit("PT calibration needs a zero at ambient (0 psi maps to 0 V)")
+            self._log_event("warning", "pt_needs_zero", "PT calibration was never zeroed at ambient")
         self.status.emit("Calibration: loaded" if ok else "Calibration: not loaded (uncalibrated values hidden)")
         if self._cal.cfg is not None:
             self._log_event("info", "calibration_loaded", str(self._calibration_path),
@@ -422,7 +434,7 @@ class RadioWorker(QtCore.QThread):
                     host_utc_us = self._now_us()
                     for ev in self.decoder.feed(data, host_utc_us, time.monotonic()):
                         if ev.kind == "block":
-                            self._handle_samples(ev.samples, batch)
+                            self._handle_samples(ev.samples, batch, ev.value)
                         elif ev.kind == "status":
                             st = ev.value
                             self._local_t0(st)
@@ -501,7 +513,7 @@ class RadioWorker(QtCore.QThread):
             self._inbox.put(m)
         self._handle_inbox()
 
-    def _handle_samples(self, samples, batch: dict) -> None:
+    def _handle_samples(self, samples, batch: dict, block: Optional[P.DataBlock] = None) -> None:
         cal = self._cal
         rows = self._rows
         state, outputs = self._state, self._outputs
@@ -512,34 +524,48 @@ class RadioWorker(QtCore.QThread):
         # Rows count as GS network time once the GS clock has been good long
         # enough for the board's 16-sample sync window to follow it.
         network = self._gs is not None and self._gs.clock.settled(gs_link.SETTLE_S)
+        health = self._health
+        if block is not None:
+            ad_bad, pt_bad, events = health.feed_block(block, samples, state, self._tank_pt)
+            for ev in events:
+                self._on_sensor_fault(ev)
+        else:
+            ad_bad, pt_bad = [False] * len(samples), [False] * len(samples)
+        ch0_fault, ch1_fault, pt_fault = (health.faulted(c) for c in ("ch0", "ch1", "pt"))
+        # A faulted 50 kg cell counts as not fitted: kg50_absent, load = kg1000.
+        ch0_absent = not cal.ch0.valid or ch0_fault
         if self._gs is not None:
-            self._gs.kg50_absent = not cal.ch0.valid
+            self._gs.kg50_absent = ch0_absent
         live: list[gs_link.LiveSample] = []
         thrust = self._thrust
-        for s in samples:
+        nan = float("nan")
+        for i, s in enumerate(samples):
             t_ms = s.utc_us / 1000.0
             self._last_sample_ms = t_ms
             ch1_v = s.volts if s.channel == 1 else rows.ch1_v
             ch0_v = s.volts if s.channel == 0 else rows.ch0_v
-            kg1000 = cal.ch1(ch1_v) if ch1_v is not None else float("nan")
-            if s.channel == 0:
+            if s.channel == 1:
+                self._ch1_bad = ad_bad[i]
+            # Railed / faulted readings get no calibrated value (raw is kept).
+            kg1000 = cal.ch1(ch1_v) if ch1_v is not None and not (ch1_fault or self._ch1_bad) else nan
+            if s.channel == 0 and not (ad_bad[i] or ch0_fault):
                 thrust.add_kg50(t_ms, cal.ch0(s.volts))
-            if cal.ch0.valid:
+            if not ch0_absent:
                 kg50 = thrust.kg50_at(t_ms)
                 load = thrust.load(t_ms, kg1000)
             else:
-                # No calibrated 50 kg cell on this HTFP: the 1000 kg cell alone
+                # No calibrated (or a faulted) 50 kg cell: the 1000 kg cell alone
                 # (the GS rule "no KG50 sample, invalid" is for a stale cell).
-                kg50, load = float("nan"), kg1000
-            psi = cal.iadc(s.iadc) if s.iadc is not None else float("nan")
+                kg50, load = nan, kg1000
+            psi = cal.iadc(s.iadc) if s.iadc is not None and not (pt_fault or pt_bad[i]) else nan
             source = "network" if network and s.synced else "local"
             line = rows.line(s, load, psi, state, outputs, kg1000, kg50, source)
             # Without a calibrated 50 kg cell the batch says kg50_absent and
             # load = kg1000 (htfp-live-ingest.md section 1); a calibrated cell
-            # gone stale (kg50 NaN) is not sent.
+            # gone stale (kg50 NaN) is not sent. A faulted PT sends no psi.
             if (source == "network" and s.channel == 1 and math.isfinite(load)
-                    and (not cal.ch0.valid or math.isfinite(kg50))):
-                live.append(gs_link.LiveSample(int(t_ms), kg1000, kg50 if cal.ch0.valid else None, load,
+                    and (ch0_absent or math.isfinite(kg50))):
+                live.append(gs_link.LiveSample(int(t_ms), kg1000, None if ch0_absent else kg50, load,
                                                psi if self._tank_pt and math.isfinite(psi) else None))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
@@ -550,17 +576,24 @@ class RadioWorker(QtCore.QThread):
             batch["board_us"].append(s.board_us)
             batch["channel"].append(s.channel)
             batch["volts"].append(s.volts)
-            batch["iadc"].append(float("nan") if s.iadc is None else s.iadc)
-            batch["ch1_v"].append(float("nan") if ch1_v is None else ch1_v)
-            batch["ch0_v"].append(float("nan") if ch0_v is None else ch0_v)
+            batch["iadc"].append(nan if s.iadc is None else s.iadc)
+            batch["ch1_v"].append(nan if ch1_v is None else ch1_v)
+            batch["ch0_v"].append(nan if ch0_v is None else ch0_v)
             batch["load_kg"].append(load)
             batch["ch0_kg"].append(kg50)
             batch["psi"].append(psi)
+        batch["faults"] = health.snapshot()
         self.launch.add_lines(lines_for_launch)
         if live and self._gs is not None:
             self._gs.queue_samples(live)
         if lines_for_log:
             self._spooler.enqueue_lines(lines_for_log)
+
+    def _on_sensor_fault(self, ev: "sensor_fault.Transition") -> None:
+        """A channel went into fault or recovered: event log and footer."""
+        self._log_event("warning" if ev.kind == "start" else "info", f"sensor_fault_{ev.kind}", ev.text,
+                        extra={"channel": ev.channel, "reason": ev.reason, "board_us": ev.board_us})
+        self.status.emit(ev.text)
 
     # ------------------------------------------------------------------
     # Session recording
@@ -593,7 +626,8 @@ class RadioWorker(QtCore.QThread):
         self._log_event("info", "saving_start", f"Saving started: {path.resolve()}",
                         extra={"calibration_path": str(self._calibration_path),
                                "calibration_revision": cal.get("revision"),
-                               "calibration": {k: cal.get("extra_channels", {}).get(k) for k in ("ch1", "ch0", "iadc")}})
+                               "calibration": {k: cal.get("extra_channels", {}).get(k) for k in ("ch1", "ch0", "iadc")},
+                               "sensor_faults": self._health.snapshot()})
         self.status.emit(f"Saving: ON → {path.resolve()}")
 
     def _stop_logging(self, quiet: bool = False) -> None:

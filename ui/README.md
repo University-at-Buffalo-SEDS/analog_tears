@@ -37,7 +37,11 @@ commands with ACKs, applies CONFIG and estimates its UTC offset from the UI's
 TIME_SYNC with simulated radio latency. Igniter ON runs the firing sequence:
 state 1 firing, 2 pilot open at 5 s, 3 pilot closed at 6.5 s, igniter off and
 4 complete at 10 s, Idle 2 s later, with a simulated thrust and tank-pressure
-curve. The radio check is skipped.
+curve. The radio check is skipped. Fault injection (tests, rehearsal):
+`sim.rail_channel(1, 0)` pins an AD7193 channel at a rail code with the ERR
+bit set (the bench's open ch1), `sim.rail_channel(1, None)` releases it, and
+`sim.pt_floating = True` makes the PT read like the unplugged J4 input
+(~1350 counts ± 70).
 
 ## Radio check
 
@@ -80,15 +84,47 @@ Min readouts over the plot window:
 Load plots scale symmetrically about zero when calibrated and min..max in raw
 mode; raw volts are shown in mV and recorded in V. A badge over each readout
 group gives that sensor's health: **OK**, **NO DATA** (nothing on its channel
-for 2 s while others arrive), **RAILED** (AD7193 input at its limit: cell
-unplugged or overloaded), **NOT CALIBRATED**, **INVALID** (no calibrated value,
-e.g. the 1000 kg load while the 50 kg cell is stale) or **OFF** (PT role Off).
+for 2 s while others arrive), **FAULT** / **RAILED** (the channel is in fault,
+see below; RAILED when the AD7193 input sits at full scale), **RAILED** also
+for a single reading at the rail, **NOT CALIBRATED**, **NEEDS ZERO** (the PT
+calibration was never zeroed at ambient, below), **INVALID** (no calibrated
+value, e.g. the 1000 kg load while the 50 kg cell is stale) or **OFF** (PT
+role Off).
+
+### No sensor / fault
+
+Each input is checked continuously (`sensor_fault.py`). A reading is bad when:
+
+| input | bad reading |
+|---|---|
+| 50 kg (ch0), 1000 kg (ch1) | AD7193 pin voltage at full scale, \|V\| ≥ 0.98 × 25.8 mV (the AD7193 clamps an out-of-range result to code 0 / 0xFFFFFF and sets its ERR bit; the board sends ERR per block, so a block with ERR and no railed conversion marks all its conversions bad) |
+| PT | below 0.45 V or above 4.6 V at the transducer (0.5–4.5 V PT; 342 / 3496 counts at 760 counts per PT volt, from the bench's 1.70 V → 1.04 V at PA0), or, while the board is Idle, a block whose counts scatter more than 12 counts (standard deviation about the block's own straight line, so a ramp is not noise; a connected PT is within a few counts, the floating J4 input jumped ±70). In a fire noise neither raises nor clears a fault (a rough chamber PT is real) |
+
+A channel goes into **fault** after 0.5 s (and at least 10 readings) of bad
+readings without a good one, and leaves it after 1 s (and 10) of good readings
+without a bad one; board time, so radio bursts don't matter. While in fault:
+its plot shows **"<sensor>: no sensor / fault"** with the reason, its readouts
+show "—" and its badge FAULT or RAILED; Show raw still plots the raw channel
+(mV or counts) so the wiring can be checked. Its calibrated column in the CSV
+and launch files is empty (raw volts and counts are still written), and no
+value of it goes to the ground station (a faulted 50 kg cell counts as not
+fitted: `kg50_absent`, `load_kg` = 1000 kg cell). A single bad reading gets no
+calibrated value either, before the fault qualifies. Start and end of every
+fault are in the event log (`sensor_fault_start` / `sensor_fault_end`, with
+channel and reason) and the footer.
+
+**Hardware note (J4 PT_IN):** the PT input has no pull-down, so with the PT
+unplugged PA0 floats (the bench read 1284–1419 counts, ~728 psi). The noise
+check catches that; the next board revision should add a pull-down (for
+example 100 kΩ from PT_IN to GND, a suggestion only), so an open input reads
+0 V and fails the range check outright.
 
 With no 50 kg calibration loaded (the GS stream then says `kg50_absent` and
 `load_kg` is the 1000 kg cell alone) the 50 kg plot shows **50 kg cell not
 fitted** instead of a curve and its readouts show "—". Show raw still plots
 its ch0 volts, so a fitted but uncalibrated cell can be checked before
-calibrating it.
+calibrating it. Without a 1000 kg calibration the 1000 kg plot likewise shows
+**1000 kg cell not calibrated**. A fault (above) takes precedence over both.
 
 Live curves are drawn with 1 px pens. Wider antialiased pens cost Qt about 100x more per frame (the GUI fell to ~1 fps at 1200 Hz); `tests/test_gui.py` fails if a live curve gets a wider pen or a full 10 s window takes more than 150 ms to repaint.
 
@@ -132,11 +168,11 @@ One row per AD7193 conversion (≈600/s at FS 2).
 | `block_seq` | DATA_BLOCK sequence number |
 | `ad_channel` | AD7193 channel of this conversion (0 or 1) |
 | `ch0_v`, `ch1_v` | AD7193 pin volts, last known value of each channel |
-| `kg1000_kg` | calibrated 1000 kg cell (ch1) |
-| `kg50_kg` | calibrated 50 kg cell (ch0) |
+| `kg1000_kg` | calibrated 1000 kg cell (ch1); empty while ch1 is in fault or this reading is at the rail |
+| `kg50_kg` | calibrated 50 kg cell (ch0); empty while ch0 is in fault |
 | `load_kg` | the 1000 kg reading: `kg1000_kg + max(0, −kg50_kg)`. The rocket hangs from the 50 kg cell and thrust unloads it fully before the 1000 kg cell takes load, so a negative KG50 counts toward it (as the ground station and DAQ count it); empty when ch1 is uncalibrated |
 | `pressure_raw` | STM32 12-bit tank pressure reading at this conversion |
-| `pressure_psi` | calibrated pressure (empty when uncalibrated) |
+| `pressure_psi` | calibrated pressure (empty when uncalibrated or the PT is in fault) |
 | `state` | board state: 0 idle, 1 firing, 2 pilot open, 3 pilot closed, 4 complete |
 | `outputs` | read-back outputs bit mask: 1 igniter, 2 pilot, 4 tanks, 8 spare |
 
@@ -182,6 +218,16 @@ takes samples from the radio worker in-process.
   previous file in `calibration_backups/`. The main window reloads it.
   Its Calibration section lists which channels the loaded file covers
   (1000 kg, 50 kg, PT); each load cell is calibrated and tared on its own.
+- **PT zero at ambient.** A 0.5–4.5 V PT reads ~380 counts at 0 psig. A PT
+  calibration that maps 0 counts to 0 psi (b = 0, as the committed file's
+  m = 0.5618 psi/count, which reads ~214 psi at ambient) or reads more than
+  25 psi at 380 counts was never zeroed: the main window's Calibration section
+  shows "PT needs a zero at ambient", the PT badge says NEEDS ZERO, and the
+  calibration window (Tank pressure) shows the same warning with **Capture
+  ambient zero**. Vent the PT to ambient and press it: the capture becomes the
+  tare and the stored points move with it, so the slope is kept (as "Preserve
+  regression"). With no zero stored before, the capture joins the fit as a
+  0 psi point instead (the status says so; check the fit).
 
 File format (version 2, the GS shape without thermal data):
 
@@ -205,6 +251,8 @@ fields are kept up to date for older tools.
 |---|---|
 | `main.py` | entry point and `RadioWorker` (port, radio check, decoding, commands, time sync, recording) |
 | `gui.py` | main window |
+| `sensor_fault.py` | per-channel fault detection (load-cell rail / ERR, PT range and noise, hysteresis), the PT zero check |
+| `plot_overlay.py` | the "no sensor / fault", "not fitted" and "not calibrated" boxes over the plots |
 | `calibration_gui.py` | calibration window |
 | `theme.py` | GS design tokens, Qt stylesheet, plot theme |
 | `htfp_protocol.py` | framing, block/STATUS/ACK/HELLO decoding, command encoding |
@@ -334,3 +382,10 @@ Tokens are never logged.
   `kg50`, so `load_kg` = 1000 kg cell. The SD launch file then says
   `kg50_absent=1` on its format line, does not declare `kg50_v` in its
   `# seds-sd-records` and `# channel=` lines, and has no `kg50_v` rows.
+- **A channel in fault** (Live plots › No sensor / fault) never sends a value.
+  A faulted 50 kg cell is sent as `kg50_absent`. While the 1000 kg cell is in
+  fault (or a reading is at the rail) no live sample is sent, because every
+  sample needs `kg1000` and `load_kg`; a faulted PT's samples leave out
+  `tank_psi` / `chamber_psi` (the GS counts them as missing). The SD launch
+  file has no `kg1000_v` / `load_kg` rows for those readings (PT rows stay),
+  as their calibrated columns are empty.

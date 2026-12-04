@@ -17,6 +17,7 @@ from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
 import gs_panel
+import plot_overlay as PO
 import theme as T
 import ui_settings
 from calibration import AD_RAIL_V
@@ -178,6 +179,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # plot shows "not fitted". From the worker's calibration_channels.
         self._kg50_absent = False
         self._cal_valid: Optional[dict] = None
+        # Per-channel fault state from the worker (sensor_fault.SensorHealth.snapshot()).
+        self._faults: dict = {}
+        self._pt_needs_zero = False
+        self._msgs: dict = {}
         cap = int(history)
         self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "ch0_raw", "psi", "iadc_raw")}
         self._flt = {k: Series(cap) for k in self._series}
@@ -390,20 +395,12 @@ class MainWindow(QtWidgets.QMainWindow):
             c.setClipToView(True)
         self.p_kg50.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
         self.p_load.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
-        # Shown over the 50 kg plot when this HTFP has no calibrated 50 kg cell
-        # (the GS stream then says kg50_absent).
-        self.kg50_overlay = QtWidgets.QGraphicsRectItem(self.p_kg50.vb)
-        self.kg50_overlay.setBrush(pg.mkBrush(T.PANEL_BACKGROUND_ALT))
-        self.kg50_overlay.setPen(pg.mkPen(T.WARNING_BORDER, width=1))
-        self.kg50_overlay_text = QtWidgets.QGraphicsTextItem(self.kg50_overlay)
-        self.kg50_overlay_text.setHtml(
-            f"<div align='center'><span style='color:{T.WARNING_TEXT};font-size:{T.TEXT_LG}px;font-weight:700'>"
-            f"50 kg cell not fitted</span><br><span style='color:{T.TEXT_MUTED};font-size:{T.TEXT_XS}px'>"
-            "No 50 kg (ch0) calibration loaded. If the cell is fitted, calibrate it under Calibration; "
-            "Show raw plots its ch0 volts.</span></div>")
-        self.kg50_overlay.setZValue(1000)
-        self.kg50_overlay.hide()
-        self.p_kg50.vb.sigResized.connect(self._place_kg50_overlay)
+        # "No sensor / fault", "not fitted" or "not calibrated" over a plot
+        # whose calibrated values are hidden (plot_overlay.py).
+        self.overlays = {"kg50": PO.PlotOverlay(self.p_kg50), "kg1000": PO.PlotOverlay(self.p_load),
+                         "psi": PO.PlotOverlay(self.p_psi)}
+        self.kg50_overlay = self.overlays["kg50"]
+        self.kg50_overlay_text = self.kg50_overlay.text
         lay.addWidget(self.plot_widget, 1)
 
         controls = QtWidgets.QHBoxLayout()
@@ -600,6 +597,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calib_channels_lbl.setToolTip("Channels the loaded calibration file covers; each load cell is "
                                            "calibrated and tared on its own in the calibration window")
         lay.addWidget(self.calib_channels_lbl)
+        self.pt_zero_warn_lbl = label("", notice="warn")
+        self.pt_zero_warn_lbl.setText(
+            "PT needs a zero at ambient: its calibration reads 0 psi at 0 V, but a 0.5-4.5 V PT reads "
+            "~380 counts at 0 psig. Vent the PT to ambient, then Open calibration › Tank pressure › "
+            "Capture ambient zero.")
+        self.pt_zero_warn_lbl.hide()
+        lay.addWidget(self.pt_zero_warn_lbl)
         return f
 
     # ------------------------------------------------------------------
@@ -683,6 +687,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append("ch0_raw", x[m0], np.asarray(b["volts"], dtype=float)[m0])
         self._append("psi", x, np.asarray(b["psi"], dtype=float))
         self._append("iadc_raw", x, np.asarray(b["iadc"], dtype=float))
+        if "faults" in b:
+            self._faults = b["faults"]
         self._dirty = True
 
     def _append(self, key: str, x: np.ndarray, y: np.ndarray) -> None:
@@ -891,16 +897,18 @@ class MainWindow(QtWidgets.QMainWindow):
         for k, (series, _unit, _fmt, scale) in keys.items():
             x, y = self._src(series).window(w)
             data[k] = (x, y * scale if scale != 1.0 else y)
-        hide50 = self._kg50_absent and not self._show_raw
-        if hide50:
-            data["kg50"] = (np.empty(0), np.empty(0))
-        self.kg50_overlay.setVisible(hide50)
-        self.c_ch0.setVisible(not hide50)
-        for curve, k in ((self.c_ch0, "kg50"), (self.c_load, "kg1000"), (self.c_psi, "psi")):
+        xs = [a[-1] for a, _ in data.values() if len(a)]   # before hiding: the view keeps scrolling
+        self._msgs = msgs = self._plot_messages()
+        curves = {"kg50": self.c_ch0, "kg1000": self.c_load, "psi": self.c_psi}
+        for k, curve in curves.items():
+            hide = msgs[k] is not None and not self._show_raw
+            if hide:
+                data[k] = (np.empty(0), np.empty(0))
+            self.overlays[k].show(msgs[k] if hide else None)
+            curve.setVisible(not hide)
             curve.setData(*data[k], connect="finite")
         self._scale_y(self.p_kg50, data["kg50"][1])
         self._scale_y(self.p_load, data["kg1000"][1])
-        xs = [a[-1] for a, _ in data.values() if len(a)]
         if xs:
             if self._data_x is None or max(xs) != self._data_x:
                 self._data_x, self._data_mono = max(xs), time.monotonic()
@@ -937,10 +945,16 @@ class MainWindow(QtWidgets.QMainWindow):
             g["max"].set(_f(hi, fmt))
             g["min"].set(_f(lo, fmt))
 
+    def _plot_messages(self) -> dict:
+        pt_off = self.pt_role_combo.currentData() == "off" if hasattr(self, "pt_role_combo") else False
+        return {k: PO.plot_message(k, faults=self._faults, cal_valid=self._cal_valid, kg50_absent=self._kg50_absent,
+                                   pt_name=self._pt_name(), pt_off=pt_off) for k in self.overlays}
+
     def _update_health(self) -> None:
         """Per-sensor badge: OK, NO DATA (nothing for STALE_S while other
-        channels arrive), RAILED (AD7193 input clipped), NOT CALIBRATED /
-        INVALID, NOT FITTED (no 50 kg calibration) or OFF (PT role off)."""
+        channels arrive), FAULT / RAILED (sensor_fault.py: no sensor), RAILED
+        (this reading clipped), NOT CALIBRATED / INVALID, NOT FITTED (no 50 kg
+        calibration), NEEDS ZERO (PT never zeroed) or OFF (PT role off)."""
         lasts = [s.last() for s in self._series.values()]
         newest = max((x[0] for x in lasts if x is not None), default=None)
         cal = self._cal_valid or {}
@@ -956,12 +970,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 text, tone, tip = "—", "muted", "No samples yet"
             elif raw is None or newest - raw[0] > self.STALE_S:
                 text, tone, tip = "NO DATA", "danger", f"No sample on this channel for {self.STALE_S:.0f} s"
+            elif (msg := self._msgs.get(key)) is not None and msg.kind == "fault":
+                railed = (self._faults.get(PO.PLOT_CHANNELS[key][0]) or {}).get("reason") == "railed"
+                text, tone, tip = "RAILED" if railed else "FAULT", "danger", msg.title + ": " + msg.detail
             elif is_ad and abs(raw[1]) >= AD_RAIL_V:
                 text, tone, tip = "RAILED", "danger", "AD7193 input at its limit: cell unplugged or overloaded"
-            elif key == "kg50" and self._kg50_absent:
-                text, tone, tip = "NOT FITTED", "muted", "No 50 kg (ch0) calibration loaded (GS stream: kg50_absent)"
+            elif msg is not None:
+                text, tone = msg.badge
+                tip = msg.title + (" (GS stream: kg50_absent)" if msg.kind == "not_fitted" else "")
             elif self._cal_valid is not None and not cal.get(ch):
                 text, tone, tip = "NOT CALIBRATED", "warn", f"No {ch} calibration loaded"
+            elif key == "psi" and self._pt_needs_zero:
+                text, tone, tip = "NEEDS ZERO", "warn", "PT calibration reads 0 psi at 0 V: zero it at ambient"
             elif val is None or not math.isfinite(val[1]):
                 text, tone, tip = "INVALID", "warn", "No calibrated value (for the 1000 kg load: 50 kg cell stale)"
             else:
@@ -970,23 +990,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._set_badge(badge, text, tone)
             badge.setToolTip(tip)
 
-    def _place_kg50_overlay(self, *_args) -> None:
-        """Centre the not-fitted box in the 50 kg plot area (pixel coordinates)."""
-        r = self.p_kg50.vb.rect()
-        t = self.kg50_overlay_text
-        t.setTextWidth(max(120.0, min(560.0, r.width() - 32)))
-        br = t.boundingRect()
-        w, h = br.width() + 16, br.height() + 8
-        self.kg50_overlay.setRect(0, 0, w, h)
-        t.setPos(8, 4)
-        self.kg50_overlay.setPos(r.center().x() - w / 2, r.center().y() - h / 2)
-
     def set_kg50_absent(self, absent: bool) -> None:
         if bool(absent) == self._kg50_absent:
             return
         self._kg50_absent = bool(absent)
         self._style_load_plots()
-        self._place_kg50_overlay()
         self._redraw()
 
     @QtCore.pyqtSlot(object)
@@ -995,6 +1003,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._cal_valid = dict(valid)
         names = (("ch1", "1000 kg"), ("ch0", "50 kg"), ("iadc", "PT"))
         self.calib_channels_lbl.setText(" · ".join(f"{n}: {'calibrated' if valid.get(k) else 'none'}" for k, n in names))
+        self._pt_needs_zero = bool(valid.get("pt_needs_zero"))
+        self.pt_zero_warn_lbl.setVisible(self._pt_needs_zero)
         self.set_kg50_absent(not valid.get("ch0"))
         self._redraw()
 

@@ -1,0 +1,264 @@
+"""Sensor fault detection (sensor_fault.py): AD7193 rail / ERR, PT range and
+noise, qualification and recovery hysteresis, the PT zero check, and the
+worker's handling of a faulted channel (recording, live samples, events)."""
+import math
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ui" / "UI"))
+
+import calibration as C  # noqa: E402
+import htfp_protocol as P  # noqa: E402
+import htfp_sim as S  # noqa: E402
+import link as L  # noqa: E402
+import sensor_fault as F  # noqa: E402
+
+RAIL_CODE_V = P.ad_code_to_volts(0)          # +25.78 mV, the bench's ch1
+
+
+def make_block(seq, t0_us, ch_codes, iadc, flags=0, dt_us=1000):
+    """A decoded block plus its samples: ch_codes is [(channel, code)]."""
+    n = len(ch_codes)
+    payload = S.encode_block(seq, t0_us, t0_us + dt_us * (n - 1), flags, 2, [c for c, _ in ch_codes],
+                             [k for _, k in ch_codes], iadc)
+    block = P.decode_block(payload)
+    return block, L.block_samples(block, L.TimeMap(), 1_700_000_000_000_000 + t0_us)
+
+
+def ok_code(v=1e-4):
+    return S.volts_to_ad_code(v)
+
+
+class Qualifier(unittest.TestCase):
+    def test_qualifies_after_half_a_second_and_recovers_after_one(self):
+        q = F.FaultQualifier()
+        t = 0
+        for _ in range(50):                       # 0 .. 0.49 s of bad conversions at 10 ms
+            self.assertIsNone(q.update(t, True, "railed"))
+            t += 10_000
+        self.assertFalse(q.faulted)
+        self.assertEqual(q.update(t, True, "railed"), "start")   # 0.50 s
+        self.assertTrue(q.faulted)
+        self.assertEqual(q.reason, "railed")
+        t += 10_000
+        for _ in range(100):                      # 0.99 s clean
+            self.assertIsNone(q.update(t, False))
+            t += 10_000
+        self.assertTrue(q.faulted)
+        self.assertEqual(q.update(t, False), "end")
+        self.assertFalse(q.faulted)
+
+    def test_a_good_conversion_restarts_the_bad_run_and_vice_versa(self):
+        q = F.FaultQualifier()
+        t = 0
+        for i in range(200):                      # bad with a good one every 40 ms: never qualifies
+            q.update(t, i % 4 != 3, "railed")
+            t += 10_000
+        self.assertFalse(q.faulted)
+        for _ in range(60):
+            q.update(t, True, "railed")
+            t += 10_000
+        self.assertTrue(q.faulted)
+        for i in range(300):                      # clean with a bad one every 0.5 s: never recovers
+            q.update(t, i % 50 == 49, "railed")
+            t += 10_000
+        self.assertTrue(q.faulted)
+
+    def test_min_samples_over_a_gap(self):
+        q = F.FaultQualifier()
+        q.update(0, True)
+        self.assertIsNone(q.update(2_000_000, True))   # 2 s apart, but only 2 conversions
+        self.assertFalse(q.faulted)
+
+    def test_no_verdict_moves_neither_run(self):
+        q = F.FaultQualifier()
+        for i in range(60):
+            q.update(i * 10_000, True, "noisy")
+        self.assertTrue(q.faulted)
+        for i in range(60, 300):
+            q.update(i * 10_000, None)
+        self.assertTrue(q.faulted)
+
+    def test_board_restart_restarts_the_run(self):
+        q = F.FaultQualifier()
+        for i in range(40):
+            q.update(5_000_000 + i * 10_000, True)
+        for i in range(20):                       # time went backwards: a new run of 0.2 s
+            q.update(i * 10_000, True)
+        self.assertFalse(q.faulted)
+
+
+class Verdicts(unittest.TestCase):
+    def test_railed_code_is_bad(self):
+        block, samples = make_block(0, 0, [(0, ok_code()), (1, 0), (0, ok_code()), (1, 0xFFFFFF)],
+                                    [1600] * 4, flags=P.BLOCK_FLAG_AD_ERROR)
+        v = F.block_ad_verdicts(block, [s.volts for s in samples])
+        self.assertEqual(v, [(False, ""), (True, "railed"), (False, ""), (True, "railed")])
+        self.assertAlmostEqual(samples[1].volts, 0.025781, places=6)
+
+    def test_err_without_a_railed_conversion_marks_the_block(self):
+        block, samples = make_block(0, 0, [(0, ok_code()), (1, ok_code())], [1600] * 2,
+                                    flags=P.BLOCK_FLAG_AD_ERROR)
+        self.assertEqual(F.block_ad_verdicts(block, [s.volts for s in samples]),
+                         [(True, "ad_error"), (True, "ad_error")])
+
+    def test_near_but_inside_full_scale_is_good(self):
+        block, samples = make_block(0, 0, [(1, ok_code(0.97 * C.AD_FULL_SCALE_V))], [1600])
+        self.assertEqual(F.block_ad_verdicts(block, [s.volts for s in samples]), [(False, "")])
+
+    def test_pt_range(self):
+        v = F.block_pt_verdicts([300, 1600, 3600, None], idle=True)
+        self.assertEqual(v, [(True, "below_floor"), (False, ""), (True, "above_ceiling"), (None, "")])
+        self.assertAlmostEqual(F.PT_FLOOR_COUNTS, 342.0)
+        self.assertAlmostEqual(F.PT_CEIL_COUNTS, 3496.0)
+
+    def test_pt_noise_floating_input_vs_connected_and_ramp(self):
+        rng = random.Random(3)
+        floating = [int(1350 + rng.uniform(-70, 70)) for _ in range(24)]      # the bench: 1284-1419
+        connected = [int(round(1600 + rng.gauss(0, 3))) for _ in range(24)]
+        ramp = [int(round(1600 - 40 * i + rng.gauss(0, 2))) for i in range(24)]   # fast vent, ~1000 counts/block
+        self.assertGreater(F.block_noise_std(floating), F.PT_NOISE_STD_COUNTS)
+        self.assertLess(F.block_noise_std(connected), F.PT_NOISE_STD_COUNTS)
+        self.assertLess(F.block_noise_std(ramp), F.PT_NOISE_STD_COUNTS)
+        self.assertTrue(all(b for b, _ in F.block_pt_verdicts(floating, idle=True)))
+        # In a fire noise gives no verdict (a rough chamber PT is not a fault).
+        self.assertTrue(all(b is None for b, _ in F.block_pt_verdicts(floating, idle=False)))
+        self.assertFalse(any(b for b, _ in F.block_pt_verdicts(connected, idle=True)))
+
+    def test_pt_needs_zero(self):
+        cfg = C.default_calibration()
+        C.set_manual_linear(cfg, "iadc", 0.5618, 0.0)     # the bench file: 0 psi at 0 counts
+        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        C.set_manual_linear(cfg, "iadc", 0.5618, -0.5618 * 380)
+        self.assertFalse(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        C.set_manual_linear(cfg, "iadc", 0.5618, -50.0)    # 0.5 V reads 163 psi
+        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        self.assertFalse(F.pt_needs_zero(C.Calibration(None).iadc))
+
+
+class Health(unittest.TestCase):
+    def feed(self, h, seconds, ch1_code=None, ch0_code=None, iadc=1600, state=0, t0=0, flags=None):
+        """Blocks of 24 alternating ch0/ch1 conversions at 1 kHz."""
+        events = []
+        t = t0
+        seq = 0
+        while t < t0 + seconds * 1e6:
+            conv = [(i & 1, (ch1_code if i & 1 else ch0_code)) for i in range(24)]
+            conv = [(c, ok_code() if k is None else k) for c, k in conv]
+            err = any(k in (0, 0xFFFFFF) for _, k in conv)
+            fl = (P.BLOCK_FLAG_AD_ERROR if err else 0) if flags is None else flags
+            pt = iadc if isinstance(iadc, list) else [iadc] * 24
+            block, samples = make_block(seq, int(t), conv, pt, flags=fl)
+            events += h.feed_block(block, samples, state)[2]
+            t += 24_000
+            seq += 1
+        return events, t
+
+    def test_bench_ch1_pinned_with_err_faults_only_ch1(self):
+        h = F.SensorHealth()
+        events, t = self.feed(h, 0.4, ch1_code=0)
+        self.assertEqual(events, [])
+        events, t = self.feed(h, 0.3, ch1_code=0, t0=t)
+        self.assertEqual([(e.channel, e.kind, e.reason) for e in events], [("ch1", "start", "railed")])
+        self.assertIn("1000 kg load cell (ch1): FAULT", events[0].text)
+        self.assertTrue(h.faulted("ch1"))
+        self.assertFalse(h.faulted("ch0"))
+        self.assertFalse(h.faulted("pt"))
+        self.assertEqual(h.snapshot()["ch1"], {"fault": True, "reason": "railed"})
+        events, t = self.feed(h, 0.9, t0=t)
+        self.assertEqual(events, [])
+        events, t = self.feed(h, 0.2, t0=t)
+        self.assertEqual([(e.channel, e.kind) for e in events], [("ch1", "end")])
+
+    def test_floating_pt_faults_while_idle(self):
+        h = F.SensorHealth()
+        rng = random.Random(1)
+        events = []
+        t = 0
+        for _ in range(40):
+            events += self.feed(h, 0.024, iadc=[int(1350 + rng.uniform(-70, 70)) for _ in range(24)], t0=t)[0]
+            t += 24_000
+        self.assertEqual([(e.channel, e.kind, e.reason) for e in events], [("pt", "start", "noisy")])
+        self.assertFalse(h.faulted("ch1"))
+
+    def test_open_pt_faults_in_any_state(self):
+        h = F.SensorHealth()
+        events, _ = self.feed(h, 0.8, iadc=0, state=2)
+        self.assertEqual([(e.channel, e.reason) for e in events], [("pt", "below_floor")])
+
+
+class WorkerFaults(unittest.TestCase):
+    """The radio worker with a faulted channel: rows keep raw volts, calibrated
+    columns stay empty, no kg goes to the GS, events are logged."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import main  # noqa: F401
+        except ImportError as e:  # pragma: no cover
+            raise unittest.SkipTest(f"PyQt6 not installed: {e}")
+
+    def setUp(self):
+        import main
+        self.dir = tempfile.TemporaryDirectory()
+        d = Path(self.dir.name)
+        cfg = C.default_calibration()
+        C.set_manual_linear(cfg, "ch1", 158000.0, 0.0)
+        C.set_manual_linear(cfg, "ch0", 7600.0, 0.0)
+        C.set_manual_linear(cfg, "iadc", 0.5618, -0.5618 * 380)
+        cal = d / "cal.json"
+        C.save_file(cal, cfg) if hasattr(C, "save_file") else cal.write_text(__import__("json").dumps(cfg))
+        self.w = main.RadioWorker(com_port="dummy", calibration_path=cal, data_dir=d / "Data")
+        self.w._reload_calibration()
+        self.status = []
+        self.w.status.connect(self.status.append)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_blocks(self, seconds, ch1_code=None, t0=0):
+        batch = main_batch()
+        t = t0
+        seq = 0
+        while t < t0 + seconds * 1e6:
+            conv = [(i & 1, ok_code() if not (i & 1) or ch1_code is None else ch1_code) for i in range(24)]
+            err = any(k in (0, 0xFFFFFF) for _, k in conv)
+            block, samples = make_block(seq, int(t), conv, [1600] * 24, flags=P.BLOCK_FLAG_AD_ERROR if err else 0)
+            self.w._handle_samples(samples, batch, block)
+            t += 24_000
+            seq += 1
+        return batch, t
+
+    def test_faulted_ch1_rows_keep_volts_and_drop_kg(self):
+        batch, t = self.run_blocks(1.0, ch1_code=0)
+        self.assertTrue(batch["faults"]["ch1"]["fault"])
+        self.assertTrue(any("FAULT" in s for s in self.status))
+        lines = [ln for _, ln, _ in list(self.w._recent)]
+        cols = __import__("recording").CSV_COLUMNS
+        rows = [dict(zip(cols, ln.rstrip("\n").split(","))) for ln in lines]
+        ch1_rows = [r for r in rows if r["ad_channel"] == "1"]
+        self.assertTrue(ch1_rows)
+        for r in ch1_rows:
+            self.assertAlmostEqual(float(r["ch1_v"]), RAIL_CODE_V, places=7)   # raw volts recorded
+            self.assertEqual(r["kg1000_kg"], "")                               # never 4075 kg
+            self.assertEqual(r["load_kg"], "")
+            self.assertNotEqual(r["pressure_psi"], "")                         # the PT is unaffected
+        self.assertTrue(all(r["kg50_kg"] != "" for r in rows[200:] if r["ad_channel"] == "0"))
+        # Recovery after 1 s clean.
+        batch, _ = self.run_blocks(1.2, t0=t)
+        self.assertFalse(batch["faults"]["ch1"]["fault"])
+        self.assertTrue(any("fault cleared" in s for s in self.status))
+        self.assertTrue(math.isfinite(batch["load_kg"][-1]))
+
+
+def main_batch():
+    import main
+    return main._new_batch()
+
+
+if __name__ == "__main__":
+    unittest.main()

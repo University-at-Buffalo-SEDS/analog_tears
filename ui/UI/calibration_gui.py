@@ -17,6 +17,7 @@ import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
 import calibration as C
+import sensor_fault
 import theme as T
 from theme import Metric, button, card, label, set_prop
 
@@ -369,6 +370,18 @@ class CalibrationWindow(QtWidgets.QWidget):
         for w in (self.m_live, self.m_cal, self.m_fit, self.m_zero, self.m_pts):
             metrics.addWidget(w, 1)
         sl.addLayout(metrics)
+        # A PT calibration that reads 0 psi at 0 V was never zeroed at ambient
+        # (sensor_fault.pt_needs_zero): offer the ambient zero right here.
+        zrow = QtWidgets.QHBoxLayout()
+        zrow.setSpacing(8)
+        self.pt_zero_lbl = label("PT needs a zero at ambient: this calibration reads 0 psi at 0 V, but a 0.5-4.5 V "
+                                 "PT reads ~380 counts at 0 psig. Vent the PT to ambient (0 psig), let it settle, "
+                                 "then Capture ambient zero: the slope is kept, only the zero moves.", notice="warn")
+        self.pt_zero_btn = button("Capture ambient zero", "warning")
+        self.pt_zero_btn.clicked.connect(self._capture_ambient_zero)
+        zrow.addWidget(self.pt_zero_lbl, 1)
+        zrow.addWidget(self.pt_zero_btn)
+        sl.addLayout(zrow)
         lay.addWidget(sel)
 
         cols = QtWidgets.QHBoxLayout()
@@ -906,6 +919,26 @@ class CalibrationWindow(QtWidgets.QWidget):
         if self.start_capture(lambda n, t: self.set_status(f"Capturing zero: {n}/{t}…", "info"), done):
             self.set_status("Capturing zero…", "info")
 
+    def _capture_ambient_zero(self) -> None:
+        """The PT's zero at ambient: a tare that keeps the slope (the stored
+        points move with the zero, as "Preserve regression")."""
+        def done(summary, error):
+            if error:
+                self.set_status(error, "danger")
+                return
+            ch = C.get_channel(self.cfg, self.key)
+            had_zero = bool(ch and ch.get("zero_raw") is not None)
+            C.set_zero_raw(self.cfg, self.key, summary.mean, True)
+            err = C.refresh_fit(self.cfg, self.key, self.fit_mode)
+            self._mark_dirty()
+            self.set_status(f"Ambient zero set to {self.unit.fmt(summary.mean)} ({summary.stats_text(self.guard())})"
+                            + ("; slope kept. Save to use it." if had_zero else
+                               "; there was no zero before, so it joins the fit as a 0 psi point. Check the fit.")
+                            + (f" Refit failed: {err}" if err else ""), "ok" if had_zero and not err else "warn")
+
+        if self.start_capture(lambda n, t: self.set_status(f"Capturing ambient zero: {n}/{t}…", "info"), done):
+            self.set_status("Capturing ambient zero (PT vented to ambient)…", "info")
+
     def _reset_channel(self) -> None:
         if not _confirm(self, f"Reset {self.sensor.label}?",
                         "This clears every point, the zero and the fit for this sensor in the draft. Nothing is "
@@ -1003,6 +1036,10 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.settle_unit.setText(self.unit.label)
         g = C.capture_guard(self.key)
         self.max_settle_edit.setPlaceholderText(self.unit.entry(g.max_settle) if self.unit.volts else f"{g.max_settle:g}")
+        needs_zero = self.key == "iadc" and sensor_fault.pt_needs_zero(C.ChannelEval(ch))
+        self.pt_zero_lbl.setVisible(needs_zero)
+        self.pt_zero_btn.setVisible(needs_zero)
+        self.pt_zero_btn.setEnabled(not busy)
         self._fill_table(ch)
         self._fill_plot(ch)
         self._refresh_steps()

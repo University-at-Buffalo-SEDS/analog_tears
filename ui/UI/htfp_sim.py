@@ -188,7 +188,7 @@ class SimBoard:
         self._next_ch = 0
         self._next_status_t = 0.0
         self._next_hello_t = 0.0
-        self._pending_conv: list[tuple[int, int, int, int]] = []  # (board_us, ch, code, iadc)
+        self._pending_conv: list[tuple[int, int, int, int, bool]] = []  # (board_us, ch, code, iadc, err)
         self._sync_samples: deque[int] = deque(maxlen=16)
         self._last_sync_t: float | None = None
         self.blocks_sent = 0
@@ -196,6 +196,19 @@ class SimBoard:
         self.rx_frames = 0
         self.commands = 0
         self._flag_dropped = False
+        # Fault injection (tests, bench rehearsal): AD7193 channels pinned at a
+        # rail code (0 or 0xFFFFFF, as the bench's open ch1: +25.78 mV) with the
+        # ERR status bit, and a floating PT input (J4 without a pull-down).
+        self.railed_channels: dict[int, int] = {}
+        self.pt_floating = False
+        self.ad_errors = 0
+
+    def rail_channel(self, ch: int, code: int | None = 0) -> None:
+        """Pin AD7193 channel `ch` at `code` (None: release it)."""
+        if code is None:
+            self.railed_channels.pop(ch, None)
+        else:
+            self.railed_channels[ch] = code & 0xFFFFFF
 
     # -- time --------------------------------------------------------------
     def _now(self) -> float:
@@ -325,8 +338,12 @@ class SimBoard:
             volts = SIM_ZERO_V + kg * SIM_V_PER_KG + noise
         else:
             volts = 0.00031 + 2e-6 * math.sin(t * 0.7) + noise
-        iadc = int(round(self.tank_raw(t) + self._rng.gauss(0.0, 2.0)))
-        return volts_to_ad_code(volts), max(0, min(4095, iadc))
+        if self.pt_floating:   # the bench's unplugged PT: ~1350 counts jumping +/-70
+            iadc = int(round(1350 + self._rng.uniform(-70.0, 70.0)))
+        else:
+            iadc = int(round(self.tank_raw(t) + self._rng.gauss(0.0, 2.0)))
+        code = self.railed_channels.get(ch)
+        return (volts_to_ad_code(volts) if code is None else code), max(0, min(4095, iadc))
 
     def step(self) -> None:
         now = self._now()
@@ -339,7 +356,10 @@ class SimBoard:
             ch = self._next_ch
             self._next_ch ^= 1
             code, iadc = self._conversion(t, ch)
-            self._pending_conv.append((self.board_us(t), ch, code, iadc))
+            # The AD7193 sets ERR when it clamps a result to all 0s or all 1s.
+            err = ch in self.railed_channels and code in (0, 0xFFFFFF)
+            self.ad_errors += err
+            self._pending_conv.append((self.board_us(t), ch, code, iadc, err))
             self._next_conv_t += period
             if len(self._pending_conv) >= self.BLOCK_TARGET:
                 self._flush_block()
@@ -372,6 +392,8 @@ class SimBoard:
         flags = (P.BLOCK_FLAG_TIME_SYNC if self._sync_valid(self._now()) else 0)
         if self.config_flags & P.CFG_NO_PRESSURE:
             flags |= P.BLOCK_FLAG_NO_PRESSURE
+        if any(c[4] for c in conv):
+            flags |= P.BLOCK_FLAG_AD_ERROR
         if self._flag_dropped:
             flags |= P.BLOCK_FLAG_DROPPED
             self._flag_dropped = False
@@ -390,4 +412,5 @@ class SimBoard:
             fire_ms=fire_ms, battery_v=12.42 - 0.002 * math.sin(now), mcu_temp_c=31.5 + 0.1 * math.sin(now / 9),
             adc_temp_c=27.0, vdda_v=3.302, blocks_sent=self.blocks_sent, blocks_dropped=self.blocks_dropped,
             tx_bytes=len(self._out), rx_frames=self.rx_frames, commands=self.commands, ad_fs=self.ad_fs,
+            ad_errors=self.ad_errors,
             radio_result=self.radio_result, config_flags=self.config_flags))

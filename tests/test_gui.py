@@ -260,7 +260,8 @@ class EndToEnd(unittest.TestCase):
             cur, hi, lo = (float(g[k].value.text()) for k in ("cur", "max", "min"))
             self.assertLessEqual(lo, cur)
             self.assertLessEqual(cur, hi)
-            self.assertEqual(g["badge"].text(), "OK")
+            # The fixture's PT calibration has 0 psi at 0 counts (never zeroed at ambient).
+            self.assertEqual(g["badge"].text(), "NEEDS ZERO" if g is win.readout_groups["psi"] else "OK")
         self.assertLess(abs(float(win.kg50_cur.value.text())), 0.5)   # sim ch0 sits at its tare
         self.assertGreater(float(win.psi_cur.value.text()), 500)       # not the load cells' numbers
         # Each load plot scales its own y range around its own data.
@@ -383,6 +384,103 @@ class EndToEnd(unittest.TestCase):
         self.pump(0.2)
         self.assertFalse(win.kg50_overlay.isVisible())
         self.assertTrue(win.c_ch0.isVisible())
+
+    def test_railed_ch1_shows_no_sensor_fault_and_recovers(self):
+        """The bench fault: ch1 pinned at code 0 (+25.78 mV) with the AD7193
+        ERR bit on every block (sim injection)."""
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.calibrate_kg50()
+        self.worker.radio.sim.rail_channel(1, 0)
+        self.assertTrue(self.pump(4, lambda: win.overlays["kg1000"].isVisible()))
+        msg = win.overlays["kg1000"].message
+        self.assertEqual(msg.title, "1000 kg cell: no sensor / fault")
+        self.assertIn("full scale", msg.detail)
+        self.assertEqual(win.load_badge.text(), "RAILED")
+        self.assertFalse(win.c_load.isVisible())
+        for m in (win.load_cur, win.load_max, win.load_min):
+            self.assertEqual(m.value.text(), "—")
+        self.assertEqual(win.kg50_badge.text(), "OK")          # the other cell is unaffected
+        self.assertFalse(win.kg50_overlay.isVisible())
+        box, vb = win.overlays["kg1000"].sceneBoundingRect(), win.p_load.vb.sceneBoundingRect()
+        self.assertTrue(vb.contains(box), (vb, box))
+        # Show raw still plots ch1, pinned at the rail, to check the wiring.
+        win.raw_values_btn.setChecked(True)
+        self.pump(0.2)
+        self.assertFalse(win.overlays["kg1000"].isVisible())
+        self.assertTrue(win.c_load.isVisible())
+        self.assertAlmostEqual(float(win.c_load.yData[-1]), 25.78125, places=3)
+        self.assertEqual(win.load_badge.text(), "RAILED")
+        win.raw_values_btn.setChecked(False)
+        # Released: clean for 1 s clears it.
+        self.worker.radio.sim.rail_channel(1, None)
+        self.assertTrue(self.pump(4, lambda: not win.overlays["kg1000"].isVisible()))
+        self.assertTrue(self.pump(2, lambda: win.load_badge.text() == "OK"))
+        self.assertNotEqual(win.load_cur.value.text(), "—")
+
+    def test_floating_pt_shows_no_sensor_fault(self):
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        self.worker.radio.sim.pt_floating = True
+        self.assertTrue(self.pump(4, lambda: win.overlays["psi"].isVisible()))
+        self.assertEqual(win.overlays["psi"].message.title, "Tank Pressure: no sensor / fault")
+        self.assertIn("noisier", win.overlays["psi"].message.detail)
+        self.assertEqual(win.psi_badge.text(), "FAULT")
+        self.assertEqual(win.psi_cur.value.text(), "—")
+        win.raw_values_btn.setChecked(True)          # counts still plotted
+        self.pump(0.2)
+        self.assertFalse(win.overlays["psi"].isVisible())
+        self.assertGreater(len(win.c_psi.yData), 0)
+        win.raw_values_btn.setChecked(False)
+        self.worker.radio.sim.pt_floating = False
+        self.assertTrue(self.pump(4, lambda: not win.overlays["psi"].isVisible()))
+
+    def test_uncalibrated_ch1_and_unzeroed_pt_are_flagged(self):
+        import calibration as C
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        # The fixture's PT reads 0 psi at 0 counts: never zeroed at ambient.
+        self.assertTrue(win._pt_needs_zero)
+        self.assertTrue(win.pt_zero_warn_lbl.isVisible())
+        self.assertIn("PT needs a zero at ambient", win.pt_zero_warn_lbl.text())
+        win.open_calibration_window()
+        cw = win._cal_window
+        self.assertFalse(cw.pt_zero_lbl.isVisible())     # the 1000 kg cell is selected
+        cw.sensor_btns["iadc"].click()
+        self.app.processEvents()
+        self.assertTrue(cw.pt_zero_lbl.isVisible())
+        self.assertTrue(cw.pt_zero_btn.isVisible())
+        cw.close()
+        cfg = C.load_file(self.cal_path)
+        C.reset_channel(cfg, "ch1")
+        self.cal_path.write_text(json.dumps(cfg))
+        win._reload_calibration_from_file()
+        self.assertTrue(self.pump(3, lambda: win.overlays["kg1000"].isVisible()))
+        self.assertEqual(win.overlays["kg1000"].message.title, "1000 kg cell not calibrated")
+        self.assertEqual(win.load_badge.text(), "NOT CALIBRATED")
+
+    def test_ambient_zero_keeps_the_pt_slope(self):
+        import calibration as C
+        win = self.win
+        self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
+        win.open_calibration_window()
+        cw = win._cal_window
+        cw.sensor_btns["iadc"].click()
+        cw.samples_spin.setValue(60)
+        import htfp_sim
+        saved, htfp_sim.SIM_TANK_RAW = htfp_sim.SIM_TANK_RAW, 385     # vented: a 0.5 V PT output
+        try:
+            self.pump(0.3)
+            cw._capture_ambient_zero()
+            self.assertTrue(self.pump(4, lambda: not cw.capture_busy))
+        finally:
+            htfp_sim.SIM_TANK_RAW = saved
+        self.assertAlmostEqual(C.get_channel(cw.cfg, "iadc")["zero_raw"], 385, delta=3)
+        ch = C.get_channel(cw.cfg, "iadc")
+        ev = C.ChannelEval(ch)
+        self.assertAlmostEqual(ev(ch["zero_raw"]), 0.0, places=6)        # ambient reads 0 psi
+        self.assertAlmostEqual(ev(ch["zero_raw"] + 178.0), 100.0, places=3)  # slope unchanged
+        self.assertFalse(cw.pt_zero_lbl.isVisible())
 
     def test_no_overlap_at_stand_window_sizes(self):
         """main.py opens 1500x940 (then maximised); 1440x900 is the smallest
