@@ -384,7 +384,7 @@ class Calibration:
 
     @property
     def loaded(self) -> bool:
-        return self.cfg is not None and (self.ch1.valid or self.iadc.valid)
+        return self.cfg is not None and (self.ch1.valid or self.ch0.valid or self.iadc.valid)
 
 
 def fit_mode_of(ch: Optional[dict]) -> str:

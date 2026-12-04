@@ -338,5 +338,13 @@ class Kg50Unloading(unittest.TestCase):
     def test_ch0_is_the_50_kg_cell(self):
         self.assertEqual(C.SENSOR_BY_CHANNEL["ch0"].id, "KG50")
 
+    def test_a_50_kg_only_calibration_counts_as_loaded(self):
+        cfg = C.default_calibration()
+        C.set_manual_linear(cfg, "ch0", 7600.0, 0.0)
+        cal = C.Calibration(cfg)
+        self.assertTrue(cal.ch0.valid)
+        self.assertFalse(cal.ch1.valid)
+        self.assertTrue(cal.loaded)
+
 if __name__ == "__main__":
     unittest.main()
