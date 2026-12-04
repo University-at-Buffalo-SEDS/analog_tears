@@ -355,8 +355,16 @@ Tokens are never logged.
 - **Live.** Every 150 ms the UI posts the new samples (1000 kg, 50 kg, load,
   tank psi) to `POST /api/ingest/live/HTFP`; an empty batch is the heartbeat.
   The GS shows them in Data › Loadcell › HTFP and records them.
-  Backoff: after `429`/`503` the UI keeps its buffer (about 10 s) and resends
-  after `retry_after_ms` (or `Retry-After`); after `409 stream_conflict`
+  **Pacing:** the station takes at most 20 batches and 2500 samples per
+  second. The UI sends at most 2000 samples/s (a token bucket with 0.2 s of
+  credit, so no second carries more than 2400) and at most one batch per
+  150 ms; a reply that advertises `limits: {batches_per_s, samples_per_s}`
+  replaces those with 80 % of the station's figures (batches capped at 10/s).
+  A backlog drains at that pace instead of 1000-sample batches.
+  Backoff: after `429` ("GS rate limit; resending") or `503` ("GS recorder
+  busy; resending") the UI keeps its buffer (about 10 s) and resends after
+  `retry_after_ms` (or `Retry-After`), else after 250 ms doubling up to 4 s.
+  A full buffer drops the oldest samples (counted). After `409 stream_conflict`
   (another HTFP is already streaming to the station; only one at a time) it
   shows "another HTFP is streaming to this station; retrying", keeps its
   buffer and tries again after `retry_after_ms` (2 s). Launch-file uploads
@@ -382,7 +390,18 @@ Tokens are never logged.
   `kg50`, so `load_kg` = 1000 kg cell. The SD launch file then says
   `kg50_absent=1` on its format line, does not declare `kg50_v` in its
   `# seds-sd-records` and `# channel=` lines, and has no `kg50_v` rows.
-- **Absent channels.** Every batch carries three flags: `kg50_absent` (no
+- **Station features.** The newer sample shape below goes only to a
+  station whose ingest replies list it in `features`: `kg1000_absent` (the
+  flag, and samples without `kg1000` / `load_kg` while it is true),
+  `pressure_absent` (the flag) and `per_field_validation` (samples that
+  leave out a single non-finite value). Until the first reply, and again
+  after a connection error, the UI sends heartbeats only. A station without
+  `features` (older, it refuses unknown fields and samples without `kg1000`)
+  gets exactly the older shape: no new flags, only complete samples, so
+  nothing while the 1000 kg cell is in fault; samples it cannot take are
+  dropped and counted, never retried.
+- **Absent channels** (stations with the features). Every batch carries
+  three flags: `kg50_absent` (no
   calibrated 50 kg cell, or it is in fault), `kg1000_absent` (no calibrated
   1000 kg cell, or it is in fault) and `pressure_absent` (the PT is in fault;
   false with the PT role Off, which is `tank_pressure_disabled`). An absent

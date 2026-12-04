@@ -104,6 +104,8 @@ class FakeGs(http.server.ThreadingHTTPServer):
         self.busy_next = 0
         self.upload_status = 202
         self.next_replies = []             # [(status, body, headers)] for the next ingest POSTs
+        self.features = None               # a list: the reply advertises these (a newer station)
+        self.limits = None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -152,6 +154,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "last_accepted_utc_ms": gs.last_ms, "server_utc_ms": now,
                                     "launch_clock": lc, "t0_utc_ms": t0,
                                     "tank_pressure_source": {"source": "valve_board", "reason": "healthy"},
+                                    **({"features": gs.features} if gs.features is not None else {}),
+                                    **({"limits": gs.limits} if gs.limits is not None else {}),
                                     **getattr(gs, "extra_reply", {})})
         if self.path.startswith("/api/board_sd/uploads?filename="):
             assert self.headers.get("Content-Type") == "text/csv"
@@ -195,7 +199,7 @@ class Client(unittest.TestCase):
         self.c.queue_samples([G.LiveSample(t + 2, 9.0, 9.0, 9.0, None)])  # not increasing: dropped
         self.gs.busy_next = 1
         self.c.step()                       # 503: kept
-        self.assertEqual(self.c.status["label"], "GS busy; resending")
+        self.assertEqual(self.c.status["label"], "GS recorder busy; resending")
         self.c.step()                       # within retry_after_ms (100): not sent yet
         self.assertEqual(self.gs.batches, [b for b in self.gs.batches if not b["samples"]])
         time.sleep(0.12)
@@ -236,6 +240,7 @@ class Client(unittest.TestCase):
         self.assertEqual(b["samples"], [{"utc_ms": t, "kg1000": 12.0, "load_kg": 12.0}])
 
     def test_kg1000_absent_batches_carry_no_kg1000_or_load(self):
+        self.gs.features = list(G.FEATURES)
         self.c.step()
         t = int(self.c.clock.now_ms())
         self.c.queue_samples([G.LiveSample(t + i, None, 5.0, None, 600.0, kg1000_absent=True) for i in range(3)])
@@ -251,6 +256,7 @@ class Client(unittest.TestCase):
         self.assertEqual(self.gs.batches[-1]["samples"], [{"utc_ms": t + 5, "kg50": 5.0, "tank_psi": 600.0}])
 
     def test_both_cells_absent_is_a_pt_only_stream(self):
+        self.gs.features = list(G.FEATURES)
         self.c.step()
         t = int(self.c.clock.now_ms())
         self.c.pressure_role = "chamber"
@@ -266,6 +272,7 @@ class Client(unittest.TestCase):
         self.assertEqual(self.gs.batches[-1]["samples"], [])
 
     def test_pressure_absent_and_normal_batches(self):
+        self.gs.features = list(G.FEATURES)
         self.c.step()
         t = int(self.c.clock.now_ms())
         self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.5, None, pressure_absent=True)])
@@ -281,6 +288,7 @@ class Client(unittest.TestCase):
                                          "tank_psi": 600.0}])
 
     def test_a_bad_value_drops_only_that_field(self):
+        self.gs.features = list(G.FEATURES)
         self.c.step()
         t = int(self.c.clock.now_ms())
         self.c.queue_samples([G.LiveSample(t, float("nan"), 5.0, float("nan"), 600.0),
@@ -292,6 +300,7 @@ class Client(unittest.TestCase):
         self.assertFalse(b["kg1000_absent"])
 
     def test_a_batch_ends_where_a_channel_goes_absent(self):
+        self.gs.features = list(G.FEATURES)
         self.c.step()
         t = int(self.c.clock.now_ms())
         self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0),
@@ -323,6 +332,105 @@ class Client(unittest.TestCase):
         self.c._nulled = {k: v - G.NULLED_HOLD_MS - 1 for k, v in self.c._nulled.items()}
         self.c.step()
         self.assertEqual(self.c.status["label"], "streaming")
+
+    def test_an_old_station_gets_only_the_old_shape(self):
+        """No `features` in the reply: a station that predates the absent
+        flags (deny_unknown_fields, kg1000 / load_kg required)."""
+        self.c.step()
+        self.assertEqual(self.c.features, frozenset())
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0),
+                              G.LiveSample(t + 1, None, 5.0, None, 600.0, kg1000_absent=True),   # ch1 faulted
+                              G.LiveSample(t + 2, float("nan"), 5.0, float("nan"), 600.0),     # one railed reading
+                              G.LiveSample(t + 3, 1.0, float("nan"), float("nan"), 600.0),     # stale kg50
+                              G.LiveSample(t + 4, 1.0, 5.0, 1.0, None, pressure_absent=True),  # PT faulted
+                              G.LiveSample(t + 5, 2.0, None, 2.0, 600.0, kg50_absent=True)])
+        for _ in range(4):
+            self.c.step()
+        bodies = [b for b in self.gs.batches if b["samples"]]
+        for b in self.gs.batches:
+            self.assertNotIn("kg1000_absent", b)
+            self.assertNotIn("pressure_absent", b)
+        sent = [smp for b in bodies for smp in b["samples"]]
+        self.assertEqual([smp["utc_ms"] for smp in sent], [t, t + 4, t + 5])
+        for smp in sent:
+            self.assertIn("kg1000", smp)
+            self.assertIn("load_kg", smp)
+        self.assertNotIn("tank_psi", sent[1])        # a faulted PT: the old station counts it missing
+        self.assertEqual(self.c.totals["not_sent"], 3)
+
+    def test_features_are_relearned_after_a_connection_error(self):
+        self.gs.features = ["kg1000_absent"]
+        self.c.step()
+        self.assertNotIn("kg1000_absent", self.gs.batches[-1])   # unknown until the first reply
+        self.assertEqual(self.c.features, frozenset({"kg1000_absent"}))
+        self.c.step()
+        self.assertIn("kg1000_absent", self.gs.batches[-1])
+        self.assertNotIn("pressure_absent", self.gs.batches[-1])      # not advertised: not sent
+        real = self.c._http.request
+
+        def fail(*a, **k):
+            raise ConnectionRefusedError()
+        self.c._http.request = fail
+        self.c.step()
+        self.assertIsNone(self.c.features)
+        self.c._http.request = real
+        self.gs.features = None                     # the station was replaced by an older one
+        self.c.step()
+        self.assertEqual(self.c.features, frozenset())
+        self.assertNotIn("kg1000_absent", self.gs.batches[-1])
+
+    def test_pacing_stays_under_the_station_limits(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, 1.0, 5.0, 1.0, 600.0) for i in range(3000)])
+        self.c.step()
+        first = len(self.gs.batches[-1]["samples"])
+        self.assertLessEqual(first, G.SAMPLES_PER_S * G.BURST_S)            # 400, not MAX_BATCH
+        self.assertGreater(first, 0)
+        # Over any second: at most SAMPLES_PER_S * (1 + BURST_S) = 2400 < 2500.
+        n0 = len(self.gs.batches)
+        start = time.monotonic()
+        while time.monotonic() - start < 1.0:
+            self.c.step()
+            time.sleep(0.02)
+        elapsed = time.monotonic() - start
+        total = sum(len(b["samples"]) for b in self.gs.batches[n0:])
+        self.assertLessEqual(total, G.SAMPLES_PER_S * (elapsed + G.BURST_S))
+        self.assertGreater(total, 1200)
+        self.assertLessEqual(G.BATCHES_PER_S, 10)
+
+    def test_advertised_limits_replace_the_defaults(self):
+        self.gs.limits = {"batches_per_s": 5, "samples_per_s": 500}
+        self.c.step()
+        self.assertEqual((self.c.batches_per_s, self.c.samples_per_s), (4.0, 400.0))
+        self.gs.limits = {"batches_per_s": 100, "samples_per_s": "x"}
+        self.c.step()
+        self.assertEqual((self.c.batches_per_s, self.c.samples_per_s), (10.0, G.SAMPLES_PER_S))
+
+    def test_backoff_without_retry_after_doubles_and_keeps_the_buffer(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, 1.0, 5.0, 1.0, 600.0) for i in range(5)])
+        self.gs.next_replies += [(503, {"status": "error", "code": "busy"}, {})] * 2
+        self.c.step()
+        self.assertEqual(self.c._backoff_ms, G.BACKOFF_MIN_MS)
+        self.assertGreater(self.c._next_live_ms, self.c._host_ms())
+        self.c._next_live_ms = 0
+        self.c.step()
+        self.assertEqual(self.c._backoff_ms, 2 * G.BACKOFF_MIN_MS)
+        self.assertEqual(len(self.c._live), 5)
+        self.c._next_live_ms = 0
+        self.c.step()
+        self.assertEqual(self.c._backoff_ms, 0.0)
+        self.assertEqual(len([s for b in self.gs.batches for s in b["samples"]]), 5)
+
+    def test_a_full_buffer_drops_the_oldest_and_counts_it(self):
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, 1.0, 5.0, 1.0, 600.0) for i in range(G.BUFFER_SAMPLES + 7)])
+        self.assertEqual(self.c.totals["dropped"], 7)
+        self.assertEqual(self.c._live[0].utc_ms, t + 7)
 
     def test_request_uses_only_contract_fields(self):
         fx = json.loads((FIX / "htfp-live-request.json").read_text())
@@ -390,7 +498,7 @@ class Client(unittest.TestCase):
                             host_ms=lambda: time.time() * 1000.0 + shift[0])
         self.gs.next_replies.append((429, {"status": "error", "code": "rate_limited"}, {"Retry-After": "1"}))
         self.c.step()
-        self.assertEqual(self.c.status["label"], "GS busy; resending")
+        self.assertEqual(self.c.status["label"], "GS rate limit; resending")
         posts = self.gs.posts
         shift[0] += 900
         self.c.step()

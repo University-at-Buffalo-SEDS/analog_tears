@@ -9,6 +9,11 @@ One background thread (GsClient) does all GS traffic:
   queued since the last batch (an empty batch is a heartbeat). Needs a token
   with upload_board_data (a board data upload token, gsu1.…). Resends after
   429/503 are safe: the GS drops everything at or before last_accepted_utc_ms.
+* Pacing: at most SAMPLES_PER_S (token bucket, BURST_S credit) and one batch
+  per BATCH_PERIOD_S, or 80 % of a reply's advertised limits.
+* Station features (reply `features`): the absent flags and per-field
+  omission go only to a station that lists them; others get the older shape
+  (complete samples, no new fields: they refuse unknown fields).
 * Absent channels: every batch says kg50_absent, kg1000_absent and
   pressure_absent (the channel has no calibration or is in fault); an absent
   channel's fields are left out of every sample, as is any value that is not
@@ -26,7 +31,8 @@ One background thread (GsClient) does all GS traffic:
   (upload token), retried after network errors, 429 and 5xx; 422 (invalid) is
   final.
 * Backoff: 429 and 503 replies (live and upload) wait retry_after_ms (or the
-  Retry-After header, seconds) before the next try; 409 stream_conflict (another
+  Retry-After header, seconds; live: else 250 ms doubling to 4 s) before the
+  next try; 409 stream_conflict (another
   HTFP is streaming to the station) keeps the buffer and retries after
   retry_after_ms (2 s).
 
@@ -64,7 +70,24 @@ CLOCK_SAMPLES = 10
 STREAMING_HOLD_MS = 2000.0        # "streaming" while a batch with samples went out this recently
 SETTLE_S = 20.0                  # rows count as network time this long after the clock first synced
 STREAM_CONFLICT_RETRY_MS = 2000.0
-NULLED_HOLD_MS = 3000.0           # show "station nulled: …" this long after a reply reported it
+NULLED_HOLD_MS = 3000.0
+# Pacing. The station takes at most 20 batches and 2500 samples per second
+# (429 rate_limited) and answers 503 busy while its recorder is loaded. The
+# client stays under that with margin: samples through a token bucket of
+# SAMPLES_PER_S with BURST_S of credit (so any one second carries at most
+# SAMPLES_PER_S * (1 + BURST_S) = 2400), at most BATCHES_PER_S posts. A reply
+# advertising limits {batches_per_s, samples_per_s} replaces the defaults,
+# times LIMIT_MARGIN.
+SAMPLES_PER_S = 2000.0
+BATCHES_PER_S = 1.0 / BATCH_PERIOD_S     # 6.7, under the 10/s cap
+MAX_BATCHES_PER_S = 10.0
+BURST_S = 0.2
+LIMIT_MARGIN = 0.8
+BACKOFF_MIN_MS = 250.0           # 429/503 without retry_after_ms: doubling up to BACKOFF_MAX_MS
+BACKOFF_MAX_MS = 4000.0
+# Station features (reply `features`) that allow the newer sample shape;
+# without them the client sends what every station accepts.
+FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation")           # show "station nulled: …" this long after a reply reported it
 
 log = logging.getLogger("htfp.gs")
 
@@ -402,12 +425,24 @@ class GsClient(threading.Thread):
         self.kg1000_absent = False
         self.pressure_absent = False
         self._nulled: dict[str, float] = {}     # field -> host ms the station last nulled it
+        # What the station accepts (reply `features`): None until a 200 reply
+        # (and again after a connection error), then the advertised set (empty
+        # for a station that predates it: the old shape only).
+        self.features: Optional[frozenset] = None
+        self.samples_per_s = SAMPLES_PER_S
+        self.batches_per_s = BATCHES_PER_S
+        self._tokens = SAMPLES_PER_S * BURST_S
+        self._tokens_ms: Optional[float] = None
+        self._backoff_ms = 0.0
         self.stream_id = stream_id or f"htfp-{int(host_ms())}"
         self._seq = 0
         self._uploads: deque[tuple[Path, float]] = deque()  # (path, not before host ms)
         self.status: dict = {"ok": False, "label": "connecting"}
         self.tank_pressure_source: Optional[dict] = None
-        self.totals = {"accepted": 0, "duplicates": 0, "out_of_range": 0, "refused": 0}
+        # dropped: oldest samples lost to a full buffer; not_sent: samples in
+        # a shape this station does not take (e.g. no kg1000 on an old station).
+        self.totals = {"accepted": 0, "duplicates": 0, "out_of_range": 0, "refused": 0, "dropped": 0,
+                       "not_sent": 0}
         self._next_view_clock_ms = 0.0
         self._next_live_ms = 0.0         # not before (host ms): retry_after_ms / stream_conflict
         self._last_samples_ms: Optional[float] = None  # host ms of the last 200 with samples
@@ -445,6 +480,8 @@ class GsClient(threading.Thread):
                 if len(self._sample_json(s, self._pressure_role)) == 1:
                     continue                         # nothing but the time: no channel has a value
                 if s.utc_ms > self._last_queued_ms:  # strictly increasing ms
+                    if len(self._live) == self._live.maxlen:
+                        self.totals["dropped"] += 1  # the deque drops the oldest
                     self._live.append(s)
                     self._last_queued_ms = s.utc_ms
 
@@ -460,7 +497,8 @@ class GsClient(threading.Thread):
                 self.step()
             except Exception as e:  # never let the GS link take the UI down
                 self._set_status(False, f"error ({type(e).__name__})")
-            self._sleep(max(0.0, BATCH_PERIOD_S - (time.monotonic() - started)))
+            period = max(BATCH_PERIOD_S, 1.0 / max(self.batches_per_s, 0.1))
+            self._sleep(max(0.0, period - (time.monotonic() - started)))
         self._http.close()
 
     def step(self) -> None:
@@ -499,9 +537,71 @@ class GsClient(threading.Thread):
         status, data, headers = self._http.request(method, path, token, body, content_type)
         return status, data, headers, t0, self._host_ms()
 
+    def _sendable(self, s: LiveSample, feats: frozenset) -> bool:
+        """The sample in a shape this station takes. Without kg1000_absent a
+        sample needs kg1000 and load_kg; without per_field_validation every
+        present channel needs its value (old stations refuse the batch over
+        a missing required field, or drop the sample)."""
+        d = self._sample_json(s, self._pressure_role)
+        if len(d) == 1:
+            return False
+        kg50_absent, kg1000_absent, _ = s.absent()
+        per_field = "per_field_validation" in feats
+        if kg1000_absent and "kg1000_absent" not in feats:
+            return False
+        if not kg1000_absent and not per_field and ("kg1000" not in d or "load_kg" not in d):
+            return False
+        if not kg50_absent and not per_field and "kg50" not in d:
+            return False
+        return True
+
+    def _refill(self, now_ms: float) -> None:
+        if self._tokens_ms is not None:
+            self._tokens += self.samples_per_s * max(0.0, now_ms - self._tokens_ms) / 1000.0
+        self._tokens = min(self._tokens, self.samples_per_s * BURST_S)
+        self._tokens_ms = now_ms
+
+    def _learn(self, reply: dict) -> None:
+        """features and limits from a 200 reply."""
+        f = reply.get("features")
+        self.features = frozenset(x for x in f if isinstance(x, str)) if isinstance(f, list) else frozenset()
+        lim = reply.get("limits")
+        sps, bps = SAMPLES_PER_S, BATCHES_PER_S
+        if isinstance(lim, dict):
+            v = lim.get("samples_per_s")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                sps = v * LIMIT_MARGIN
+            v = lim.get("batches_per_s")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                bps = min(v * LIMIT_MARGIN, MAX_BATCHES_PER_S)
+        self.samples_per_s, self.batches_per_s = float(sps), float(bps)
+
+    def _back_off(self, reply: dict, headers: dict) -> None:
+        """429/503: wait retry_after_ms (or Retry-After), else back off
+        doubling from BACKOFF_MIN_MS. The buffer is kept."""
+        wait = retry_after_ms(reply, headers, -1.0)
+        if wait < 0:
+            self._backoff_ms = min(max(self._backoff_ms * 2.0, BACKOFF_MIN_MS), BACKOFF_MAX_MS)
+            wait = self._backoff_ms
+        self._next_live_ms = self._host_ms() + wait
+
     def _post_live(self) -> None:
-        with self._lock:
-            batch = list(self._live)[:MAX_BATCH] if self.clock.valid else []
+        feats = self.features
+        self._refill(self._host_ms())
+        batch: list[LiveSample] = []
+        if self.clock.valid and feats is not None:
+            limit = min(MAX_BATCH, int(self._tokens))
+            with self._lock:
+                # The oldest samples, up to the paced limit. One this station
+                # cannot take never will: it is dropped and counted.
+                while self._live and len(batch) < limit:
+                    smp = self._live.popleft()
+                    if self._sendable(smp, feats):
+                        batch.append(smp)
+                    else:
+                        self.totals["not_sent"] += 1
+                self._live.extendleft(reversed(batch))
+        feats = feats or frozenset()
         # One set of absent flags per batch: a batch ends where a channel's
         # absence changes (the rest goes in the next one).
         if batch:
@@ -515,9 +615,13 @@ class GsClient(threading.Thread):
         body = {"schema": SCHEMA, "source": "HTFP", "stream_id": self.stream_id, "seq": self._seq,
                 "tank_pressure_disabled": self.tank_pressure_disabled,
                 "kg50_absent": kg50_absent,
-                "kg1000_absent": kg1000_absent,
-                "pressure_absent": pressure_absent and self._pressure_role != "off",
                 "samples": [self._sample_json(s, self._pressure_role) for s in batch]}
+        # Only to a station that advertises them: older ones refuse unknown fields.
+        if "kg1000_absent" in feats:
+            body["kg1000_absent"] = kg1000_absent
+        if "pressure_absent" in feats:
+            body["pressure_absent"] = pressure_absent and self._pressure_role != "off"
+        self._tokens -= len(batch)
         if self._pressure_role == "chamber":
             # Only when needed: stations before pressure_role refuse unknown
             # fields, and ox_tank / off are the defaults it implies.
@@ -526,6 +630,7 @@ class GsClient(threading.Thread):
             status, data, headers, t_send, t_recv = self._timed(
                 "POST", "/api/ingest/live/HTFP", self._upload_token, json.dumps(body).encode(), "application/json")
         except OSError as e:
+            self.features = None          # re-learn them from the next reply
             self._unreachable(e)
             return
         if status in (401, 403):
@@ -537,6 +642,9 @@ class GsClient(threading.Thread):
             reply = {}
         if not isinstance(reply, dict):
             reply = {}
+        if status == 200:
+            self._learn(reply)
+            self._backoff_ms = 0.0
         if isinstance(reply.get("server_utc_ms"), (int, float)):
             self.clock.add(t_send, t_recv, reply["server_utc_ms"])
         if "launch_clock" in reply:
@@ -580,8 +688,8 @@ class GsClient(threading.Thread):
             self._set_status(False, "another HTFP is streaming to this station; retrying")
         elif status in (429, 503):
             # Keep the buffer; resend after retry_after_ms (or Retry-After).
-            self._next_live_ms = self._host_ms() + retry_after_ms(reply, headers)
-            self._set_status(True, "GS busy; resending")
+            self._back_off(reply, headers)
+            self._set_status(True, "GS rate limit; resending" if status == 429 else "GS recorder busy; resending")
         elif status in (400, 413):
             with self._lock:
                 self._live.clear()
