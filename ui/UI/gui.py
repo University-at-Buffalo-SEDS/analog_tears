@@ -105,11 +105,23 @@ class Series:
         return float(self.t[k]), float(self.y[k])
 
     def window(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
-        t, y = self.arrays()
-        if not len(t):
-            return t, y
-        i0 = int(np.searchsorted(t, t[-1] - seconds))
-        return t[i0:], y[i0:]
+        """The last `seconds` of samples. Copies only that window, never the
+        whole ring (a full 10 min ring is 720k samples per series)."""
+        if self.n < self.cap:
+            t, y = self.t[: self.n], self.y[: self.n]
+            if not len(t):
+                return t, y
+            i0 = int(np.searchsorted(t, t[-1] - seconds))
+            return t[i0:], y[i0:]
+        old_t, new_t = self.t[self.i:], self.t[: self.i]   # chronological: old then new
+        last = new_t[-1] if self.i else old_t[-1]
+        cut = last - seconds
+        if self.i and new_t[0] <= cut:
+            i0 = int(np.searchsorted(new_t, cut))
+            return new_t[i0:], self.y[i0: self.i]
+        k = int(np.searchsorted(old_t, cut))
+        return (np.concatenate((old_t[k:], new_t)),
+                np.concatenate((self.y[self.i + k:], self.y[: self.i])))
 
 
 def ema(y: np.ndarray, alpha: float, state: Optional[float]) -> tuple[np.ndarray, Optional[float]]:
@@ -155,6 +167,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._show_raw = False
         self._t0: Optional[float] = None
         self._dirty = False
+        self._data_x: Optional[float] = None     # newest sample time shown
+        self._data_mono = 0.0                    # when it arrived (monotonic)
+        self._shown_xmax: Optional[float] = None
         self._status: Optional[P.Status] = None
         self._hello: Optional[P.Hello] = None
         self._last_status_mono: Optional[float] = None
@@ -206,7 +221,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._calib_file_watcher.fileChanged.connect(self._on_calibration_file_changed)
 
         self._frame_timer = QtCore.QTimer(self)
-        self._frame_timer.setInterval(33)
+        # Every display frame (~120 Hz cap): the time axis scrolls smoothly
+        # between the ~50 sample blocks/s the board sends.
+        self._frame_timer.setInterval(8)
+        self._frame_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._frame_timer.timeout.connect(self._redraw_if_dirty)
         self._frame_timer.start()
         self._age_timer = QtCore.QTimer(self)
@@ -331,9 +349,10 @@ class MainWindow(QtWidgets.QMainWindow):
             row = QtWidgets.QHBoxLayout()
             row.setSpacing(6)
             cur, hi, lo = Metric("Now"), Metric("Max"), Metric("Min")
-            for w in (cur, hi, lo):
+            # "Now" carries the unit ("NOW (RAW)"), so it gets a little more room.
+            for w, stretch in ((cur, 4), (hi, 3), (lo, 3)):
                 w.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
-                row.addWidget(w, 1)
+                row.addWidget(w, stretch)
             g.addLayout(row)
             readouts.addLayout(g, 1)
             self.readout_groups[key] = {"name": name_lbl, "badge": badge, "cur": cur, "max": hi, "min": lo}
@@ -830,10 +849,30 @@ class MainWindow(QtWidgets.QMainWindow):
     def _src(self, key: str) -> Series:
         return (self._flt if self._filter_enabled else self._series)[key]
 
+    # The view trails the newest sample by this much and advances on the
+    # wall clock in between blocks, so scrolling is smooth at the frame rate.
+    SCROLL_LAG_S = 0.04
+
     def _redraw_if_dirty(self) -> None:
-        if self._dirty and not self._paused:
+        if self._paused:
+            return
+        if self._dirty:
             self._dirty = False
             self._redraw()
+        elif self._data_x is not None:
+            self._scroll_x()
+
+    def _view_xmax(self) -> Optional[float]:
+        if self._data_x is None:
+            return None
+        ahead = time.monotonic() - self._data_mono
+        return self._data_x - self.SCROLL_LAG_S + min(max(ahead, 0.0), self.SCROLL_LAG_S)
+
+    def _scroll_x(self) -> None:
+        xmax = self._view_xmax()
+        if xmax is not None and xmax != self._shown_xmax:
+            self._shown_xmax = xmax
+            self.p_psi.setXRange(xmax - self._window_seconds, xmax, padding=0)  # the others are x-linked
 
     # Plot keys per mode: (series, unit, readout format, display scale). Raw
     # load-cell volts are shown in mV (recorded in V): 0.1 uV resolution fits.
@@ -863,8 +902,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._scale_y(self.p_load, data["kg1000"][1])
         xs = [a[-1] for a, _ in data.values() if len(a)]
         if xs:
-            xmax = max(xs)
-            self.p_psi.setXRange(xmax - w, xmax, padding=0)
+            if self._data_x is None or max(xs) != self._data_x:
+                self._data_x, self._data_mono = max(xs), time.monotonic()
+            self._shown_xmax = None
+            self._scroll_x()
         self._update_readouts(data)
         self._update_health()
 
@@ -1013,6 +1054,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 s.clear()
         self._ema_state.clear()
         self._t0 = None
+        self._data_x = None
         self._redraw()
 
     # ------------------------------------------------------------------

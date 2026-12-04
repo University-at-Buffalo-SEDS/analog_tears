@@ -72,7 +72,7 @@ class RadioWorker(QtCore.QThread):
     ACK_GUARD_SECONDS = 0.5
     ACK_WAIT_TIMEOUT_SECONDS = 2.0
     TIME_SYNC_PERIOD_S = 1.0
-    SAMPLE_EMIT_PERIOD_S = 0.05
+    SAMPLE_EMIT_PERIOD_S = 0.01  # each block reaches the plots as it arrives
     STATS_EMIT_PERIOD_S = 0.25
     RECENT_SECONDS = 10.0
 
