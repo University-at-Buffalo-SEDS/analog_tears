@@ -13,6 +13,10 @@ conversion). Output: HTFP_LAUNCH_<n>.CSV next to it, rows
             Any role but ox_tank also says tank_pressure_disabled=1 (the HTFP
             is no tank PT candidate).
 
+Without a calibrated 50 kg cell (kg50_absent, or no kg50 row at all) the file
+has no kg50_v rows, does not declare kg50_v in its records/channel lines and
+says kg50_absent=1 on its format line (external-board-sd-format.md 2.2/2.4).
+
 timestamp_ms is the GS network UTC (time_source=network) when the row was on
 the GS clock, else the board's uptime ms (time_source=local, kept but never
 aligned by the station). Uncalibrated readings are left out.
@@ -99,10 +103,13 @@ PT_SENSORS = {"ox_tank": "tank_pressure_v", "chamber": "chamber_pressure_v"}
 
 def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict] = None,
            pressure_role: Optional[str] = None, tank_pressure_disabled: bool = False,
+           kg50_absent: Optional[bool] = None,
            firmware: str = "", ad_rate_hz: float = 600.0) -> Optional[Path]:
     """Convert one UI launch CSV. Returns the new file, or None when it had no
     calibrated rows (nothing the GS could use). pressure_role ox_tank |
-    chamber | off; tank_pressure_disabled=True alone means off."""
+    chamber | off; tank_pressure_disabled=True alone means off. kg50_absent:
+    True drops any kg50 rows; None decides from the rows (no calibrated kg50
+    reading at all means absent)."""
     role = pressure_role or ("off" if tank_pressure_disabled else "ox_tank")
     if role not in ("ox_tank", "chamber", "off"):
         raise ValueError(f"pressure_role {role!r}")
@@ -147,13 +154,15 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
                 load = _num(r.get("load_kg"))
                 if load is not None:
                     row(ts, mono, board_us, "load_kg", load, None, None, source)
-            elif ch == 0:
+            elif ch == 0 and not kg50_absent:
                 kg = _num(r.get("kg50_kg"))
                 v = _num(r.get("ch0_v"))
                 if kg is not None:
                     row(ts, mono, board_us, "kg50_v", kg, None if v is None else volts_to_ad_code(v), v, source)
     if not rows:
         return None
+    if kg50_absent is None:
+        kg50_absent = not any(",kg50_v," in r for r in rows)
 
     fmt = "# seds-sd,format=external,version=1,board=HTFP,tick_hz=1000000"
     if firmware:
@@ -162,16 +171,21 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
         fmt += ",tank_pressure_disabled=1"
     if role == "chamber":
         fmt += ",pressure_role=chamber"   # ox_tank / off are what its absence implies
+    if kg50_absent:
+        fmt += ",kg50_absent=1"
     rate = int(round(ad_rate_hz / 2))
     header = [
         COLUMNS,
         fmt,
-        "# seds-sd-records,kg1000_v:v=kg:a=code:r=V:c=kg,kg50_v:v=kg:a=code:r=V:c=kg,"
+        "# seds-sd-records,kg1000_v:v=kg:a=code:r=V:c=kg,"
+        + ("" if kg50_absent else "kg50_v:v=kg:a=code:r=V:c=kg,")
         + (f"{pt_sensor}:v=psig:a=code:r=V:c=psig," if pt_sensor else "") + "load_kg:v=kg",
         calibration_line(cal_cfg, {"ox_tank": "tank", "chamber": "chamber"}.get(role)),
         f"# channel=kg1000_v,source_node=HTFP,adc=AD7193,adc_channel=1,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
-        f"# channel=kg50_v,source_node=HTFP,adc=AD7193,adc_channel=0,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
     ]
+    if not kg50_absent:
+        header.append(f"# channel=kg50_v,source_node=HTFP,adc=AD7193,adc_channel=0,raw_units=V,"
+                      f"converted_units=kg,sample_rate_hz={rate}")
     if pt_sensor:
         header.append(f"# channel={pt_sensor},source_node=HTFP,adc=STM32_ADC,raw_units=V,converted_units=psig,"
                       f"sample_rate_hz={rate}")

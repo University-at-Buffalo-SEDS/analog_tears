@@ -21,6 +21,12 @@ python3 ui/UI/main.py --port /dev/tty.usbserial-XXXX   # real radio or cable
 python3 ui/UI/main.py dummy                             # simulated board
 ```
 
+To send the data to a ground station, pair once (GS app: Settings › Ground
+Station › Pair extra hardware shows a code; HTFP UI: Ground station › Pair
+with station…, URL `http://<station>:3000`). See
+[`ui/README.md`](ui/README.md#ground-station-link) for the TLS options and
+`--pt-role`.
+
 ## Tests
 
 From the repository root:
@@ -35,6 +41,9 @@ are skipped without one. `test_gui.py` runs the UI offscreen against the
 simulator and is skipped when PyQt6/pyqtgraph are not installed; set
 `QT_QPA_PLATFORM=offscreen` when running it on a machine without a display
 (the test sets it if unset).
+`test_gs_pairing.py` runs the ground-station TLS and pairing checks against a
+local fake station; its https cases make a throwaway self-signed certificate
+with `openssl` and are skipped without it.
 
 ## Building the firmware
 

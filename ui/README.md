@@ -185,19 +185,75 @@ fields are kept up to date for older tools.
 | `htfp_sim.py` | simulated board and the Python block encoder |
 | `recording.py` | CSV rows, session spooler, launch files |
 | `calibration.py` | calibration model, fits, capture checks, saving |
+| `gs_link.py` | ground station client: live ingest, launch clock, network time, uploads, TLS modes |
+| `gs_pairing.py` | pairing (`POST /api/pairing/claim`), the 0600 pairing store, link setup from flags + pairing |
+| `gs_panel.py` | the Ground station section and the Pair dialog |
+| `gs_sd_export.py` | launch files in the GS external-board SD format |
 
 Tests live in `../tests` (see the repository README).
 
 ## Ground station link
 
 Follows the GS contract (GroundStation26 `docs/integration/htfp-live-ingest.md`
-and `docs/integration/external-board-sd-format.md`).
+and `docs/integration/external-board-sd-format.md`). The HTFP only sends data
+to the ground station (live samples and the launch files); the station never
+sequences or controls the HTFP.
+
+### Setting up the ground station link
+
+1. **Pair.** In the GS app open **Settings › Ground Station › Pair extra
+   hardware**; it shows an 8-character code (`XXXX-XXXX`). In the HTFP UI's
+   **Ground station** section select **Pair with station…**, enter the
+   station URL `http://<station>:3000`, the code (case and dashes do not
+   matter) and a name for this HTFP (default: the host name), then **Pair**.
+   Headless: `python3 main.py --gs http://<station>:3000 --gs-pair ABCD-EF12
+   [--gs-device-name NAME]` pairs, prints the station and expiry, and exits.
+2. **TLS.** Pairing over `http://<station>:3000` is the simple way: the
+   station's reply carries its https certificate's SHA-256 fingerprint and
+   https port, and the link then moves to `https://<station>:<https port>`
+   pinned to that certificate (accepted only when the fingerprint matches,
+   whatever its CA or host name). Untick **Then use https with the station's
+   pinned certificate** to stay on http. Pairing over `https://` directly
+   needs the station's CA (`--gs-ca-file`) or **Ignore certificate**; the
+   certificate it used is then pinned.
+3. **PT role.** Choose what the HTFP's PT measures (**HTFP PT** selector, or
+   `--pt-role ox_tank|chamber|off`), below.
+4. **Start.** With a pairing stored, start the UI without `--gs`: it streams
+   to the paired station and uploads the launch files automatically. The
+   status shows *connected; streaming starts when the station clock is settled
+   (~20 s)* until the network clock has settled, then *streaming*.
+
+The section shows the paired station and URL, the token's expiry (warned
+within 7 days: **Re-pair…** with a new code), how the certificate is checked,
+**Re-pair…** and **Forget** (removes the token; streaming and uploads stop).
+The pairing (token, URL, fingerprint, station name, expiry) and this
+machine's stable random `device_id` are stored in
+`ui/UI/htfp_gs_pairing.json` with mode 0600 (not committed). The token is
+never logged or shown.
+
+**Certificate checks** for an `https://` station, in order:
+
+| | when | |
+|---|---|---|
+| Ignore certificate (insecure) | the **Ignore station certificate** box (remembered) or `--gs-insecure-tls` | any certificate is accepted; a warning is shown and logged. Only for a station you cannot pair over http |
+| Pinned | a pairing for that host with a fingerprint | accepted iff the leaf certificate's SHA-256 matches; a changed certificate shows "certificate does not match the paired station (re-pair?)" |
+| Verified | otherwise | the system CAs, or `--gs-ca-file CA.pem` |
+
+`http://` URLs have no certificate. The same rules apply to live streaming and
+to the launch-file upload.
 
 | Option | Use |
 |---|---|
-| `--gs http://<station>` (or `HTFP_GS_URL`) | the station |
-| `--gs-upload-token-file` (or `HTFP_GS_UPLOAD_TOKEN`) | a board data upload token (`gsu1.…`, Admin › Board data upload tokens): live ingest, the launch clock from its replies, network time, launch-file upload |
+| `--gs http://<station>:3000` (or `HTFP_GS_URL`) | the station; without it the paired station is used |
+| `--gs-pair CODE`, `--gs-device-name NAME` | pair headless with `--gs`, store it and exit |
+| `--gs-forget` | forget the stored pairing and exit |
+| `--gs-insecure-tls` | do not check the station's https certificate (insecure) |
+| `--gs-ca-file CA.pem` | verify the station's https certificate against this CA |
+| `--gs-upload-token-file` (or `HTFP_GS_UPLOAD_TOKEN`) | manual fallback: a board data upload token (`gsu1.…`, Admin › Board data upload tokens) instead of pairing; it wins over the paired token |
 | `--gs-token-file` (or `HTFP_GS_TOKEN`) | a `view_data` token: launch clock and network time only (polling) when there is no upload token |
+
+With `--gs` naming another host than the paired station, the pairing's token
+and pin are not used.
 
 Tokens are never logged.
 
@@ -222,6 +278,12 @@ Tokens are never logged.
 - **Live.** Every 150 ms the UI posts the new samples (1000 kg, 50 kg, load,
   tank psi) to `POST /api/ingest/live/HTFP`; an empty batch is the heartbeat.
   The GS shows them in Data › Loadcell › HTFP and records them.
+  Backoff: after `429`/`503` the UI keeps its buffer (about 10 s) and resends
+  after `retry_after_ms` (or `Retry-After`); after `409 stream_conflict`
+  (another HTFP is already streaming to the station; only one at a time) it
+  shows "another HTFP is streaming to this station; retrying", keeps its
+  buffer and tries again after `retry_after_ms` (2 s). Launch-file uploads
+  honour the same retry hints.
 - **HTFP PT.** The **HTFP PT** selector (or `--pt-role ox_tank|chamber|off`)
   says what the HTFP's PT measures:
   - **Ox tank PT** (default): live `tank_psi` and SD `tank_pressure_v`. The GS
@@ -240,4 +302,6 @@ Tokens are never logged.
   (not committed) and restored at the next start; the flags override it. The
   board's stream change is applied while it is Idle.
 - **No calibrated 50 kg cell.** Live batches say `kg50_absent` and leave out
-  `kg50`, so `load_kg` = 1000 kg cell.
+  `kg50`, so `load_kg` = 1000 kg cell. The SD launch file then says
+  `kg50_absent=1` on its format line, does not declare `kg50_v` in its
+  `# seds-sd-records` and `# channel=` lines, and has no `kg50_v` rows.

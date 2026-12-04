@@ -17,3 +17,6 @@ compile_commands.json
 # HTFP UI operator settings (per machine)
 ui/UI/htfp_ui_settings.json
 ui/UI/htfp_ui_settings.tmp
+# Ground station pairing: holds an upload token (0600, per machine)
+ui/UI/htfp_gs_pairing.json
+ui/UI/htfp_gs_pairing.json.tmp

@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ui" / "UI"))
+sys.path.insert(1, str(ROOT / "tests"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
@@ -123,6 +124,57 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(saved, [("pt_role", "chamber"), ("pt_role", "off")])
         finally:
             main.save_setting = orig
+
+    def test_ground_station_pairing_dialog_and_certificate_choice(self):
+        import gs_pairing as GP
+        from test_gs_pairing import TOKEN, Station, ok_reply
+        st = Station().start()
+        try:
+            st.claim_reply = ok_reply(fp=None, expires_in_days=3)
+            store = GP.PairingStore(Path(self.dir.name) / "pairing.json")
+            sec = self.win.gs_section
+            self.worker.gs_setup = sec.setup = GP.GsSetup(store=store)
+            sec.refresh()
+            self.assertEqual(sec.pair_btn.text(), "Pair with station…")
+            self.assertFalse(sec.forget_btn.isVisible())
+            dlg = sec.open_pair_dialog()
+            dlg.url_edit.setText(st.url)
+            dlg.code_edit.setText("abcd ef12")
+            dlg.name_edit.setText("Stand HTFP")
+            dlg.pair_btn.click()
+            self.assertTrue(self.pump(5, lambda: dlg.result() == QtWidgets.QDialog.DialogCode.Accepted))
+            self.assertEqual(st.claims[-1]["code"], "ABCD-EF12")
+            self.assertEqual(store.load().token, TOKEN)
+            self.assertIn("Main GS", sec.station_lbl.text())
+            self.assertIn("re-pair soon", sec.expiry_lbl.text())           # 3 days left: warned
+            self.assertEqual(sec.expiry_lbl.property("notice"), "warn")
+            self.assertEqual(sec.pair_btn.text(), "Re-pair…")
+            self.assertNotIn(TOKEN, sec.station_lbl.text() + sec.cert_lbl.text() + sec.expiry_lbl.text())
+            # The worker reconnects with the pairing and streams to the station.
+            self.assertTrue(self.pump(5, lambda: self.worker.gs_config is not None and len(st.batches) > 0))
+            self.assertEqual(self.worker.gs_config.upload_token, TOKEN)
+            self.assertTrue(self.pump(3, lambda: "settled" in sec.status_lbl.text()))
+            # Ignore certificate: confirmed, stored, warned.
+            self.win._confirm = lambda *a: True
+            sec._confirm = self.win._confirm
+            sec.insecure_box.setChecked(True)
+            self.assertTrue(store.tls_insecure)
+            self.assertFalse(sec.insecure_warn.isHidden())
+            sec.insecure_box.setChecked(False)
+            self.assertTrue(sec.insecure_warn.isHidden())
+            # A wrong code keeps the dialog open with the reason.
+            st.claim_reply = (403, {"code": "pairing_code_invalid"}, {})
+            dlg = sec.open_pair_dialog()
+            dlg.code_edit.setText("ZZZZ-ZZZZ")
+            dlg.pair_btn.click()
+            self.assertTrue(self.pump(5, lambda: "did not accept" in dlg.msg.text()))
+            dlg.reject()
+            sec.forget()
+            self.assertIsNone(store.load())
+            self.assertTrue(self.pump(3, lambda: self.worker.gs_config is None))
+            self.assertEqual(sec.badge.text(), "OFF")
+        finally:
+            st.stop()
 
     def test_calibration_window_capture_and_save(self):
         import calibration as C

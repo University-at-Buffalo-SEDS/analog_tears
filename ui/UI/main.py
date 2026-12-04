@@ -28,6 +28,7 @@ import htfp_protocol as P
 import rfd_modem
 from calibration import Calibration
 import gs_link
+import gs_pairing
 import ui_settings
 import gs_sd_export
 from thrust_load import ThrustLoad
@@ -77,7 +78,8 @@ class RadioWorker(QtCore.QThread):
                  sim_rate_hz: Optional[float] = None, sim_loss: float = 0.0,
                  data_dir: Path = DATA_DIR, pt_role: str = "ox_tank",
                  gs_url: Optional[str] = None, gs_token: Optional[str] = None,
-                 gs_upload_token: Optional[str] = None, parent=None):
+                 gs_upload_token: Optional[str] = None,
+                 gs_setup: Optional[gs_pairing.GsSetup] = None, parent=None):
         super().__init__(parent)
         self._com_port = com_port
         self._baudrate = int(baudrate)
@@ -98,15 +100,16 @@ class RadioWorker(QtCore.QThread):
         self._pt_role = pt_role if pt_role in PT_ROLES else "ox_tank"
         self._tank_pt_sent_at = 0.0
         # Ground station (gs_link.py): launch clock, network time, live
-        # ingest and the launch-file upload.
-        self._gs: Optional[gs_link.GsClient] = None
-        if gs_url:
-            self._gs = gs_link.GsClient(
-                gs_url, upload_token=gs_upload_token, view_token=gs_token,
-                on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
-                on_upload=lambda d: self._inbox.put(("gs_upload", d)))
+        # ingest and the launch-file upload. Data ingress only: the GS never
+        # sequences or controls the HTFP. gs_setup (gs_pairing.py) holds the
+        # command line and the stored pairing; reload_gs() applies changes.
+        if gs_setup is None:
+            gs_setup = gs_pairing.GsSetup(url_arg=gs_url, upload_token_arg=gs_upload_token, view_token=gs_token)
+        self.gs_setup = gs_setup
         self._gs_t0_net_ms: Optional[float] = None
         self._gs_kind = "idle"
+        self._gs: Optional[gs_link.GsClient] = None
+        self._gs_cfg: Optional[gs_link.GsConfig] = None
         self._last_upload: Optional[dict] = None
         # The 1000 kg load with the KG50 unloading (the GS definition).
         self._thrust = ThrustLoad()
@@ -128,6 +131,7 @@ class RadioWorker(QtCore.QThread):
         self.launch = LaunchRecorder(self._data_dir / "LAUNCH", on_event=self._on_launch_event)
         self._last_radio_check: dict = {"result": "skipped" if self.radio.simulate else "pending",
                                         "label": "sim" if self.radio.simulate else "pending", "summary": ""}
+        self._gs = self._make_gs(gs_setup.config())
 
     # ------------------------------------------------------------------
     # Thread-safe API (called from the GUI thread)
@@ -156,6 +160,15 @@ class RadioWorker(QtCore.QThread):
     @property
     def pt_role(self) -> str:
         return self._pt_role
+
+    def reload_gs(self) -> None:
+        """Re-read the GS setup (after pairing, Forget or the certificate
+        choice) and reconnect with it."""
+        self._inbox.put(("gs_config", self.gs_setup.config()))
+
+    @property
+    def gs_config(self) -> Optional[gs_link.GsConfig]:
+        return self._gs_cfg
 
     @property
     def _tank_pt(self) -> bool:
@@ -207,6 +220,10 @@ class RadioWorker(QtCore.QThread):
                     self._send_config(msg[1])
                 elif kind == "gs_clock":
                     self._on_gs_clock(msg[1])
+                elif kind == "gs_status":
+                    self._emit_gs_status()
+                elif kind == "gs_config":
+                    self._apply_gs(msg[1])
                 elif kind == "gs_upload":
                     d = msg[1]
                     self._last_upload = d
@@ -489,7 +506,7 @@ class RadioWorker(QtCore.QThread):
         logging = self._logging_enabled and not self._logging_paused
         # Rows count as GS network time once the GS clock has been good long
         # enough for the board's 16-sample sync window to follow it.
-        network = self._gs is not None and self._gs.clock.settled(20.0)
+        network = self._gs is not None and self._gs.clock.settled(gs_link.SETTLE_S)
         if self._gs is not None:
             self._gs.kg50_absent = not cal.ch0.valid
         live: list[gs_link.LiveSample] = []
@@ -680,6 +697,41 @@ class RadioWorker(QtCore.QThread):
                 return int(net * 1000)
         return time.time_ns() // 1000
 
+    def _make_gs(self, cfg: Optional[gs_link.GsConfig]) -> Optional[gs_link.GsClient]:
+        self._gs_cfg = cfg
+        if cfg is None:
+            return None
+        try:
+            gs = gs_link.GsClient(
+                cfg.url, upload_token=cfg.upload_token, view_token=cfg.view_token, tls=cfg.tls,
+                on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
+                on_upload=lambda d: self._inbox.put(("gs_upload", d)),
+                on_status=lambda st: self._inbox.put(("gs_status",)))
+        except (ValueError, OSError) as e:
+            self.status.emit(f"Ground station not used: {e}")
+            self._gs_cfg = None
+            return None
+        gs.pressure_role = self._pt_role
+        if cfg.tls.insecure and cfg.url.lower().startswith("https:"):
+            self._log_event("warning", "gs_tls_insecure",
+                            f"{cfg.url}: the station's TLS certificate is NOT checked (insecure)")
+        return gs
+
+    def _apply_gs(self, cfg: Optional[gs_link.GsConfig]) -> None:
+        """Replace the GS client (worker thread)."""
+        old = self._gs
+        if old is not None:
+            old.stop()
+        self._gs_t0_net_ms = None
+        self._gs_kind = "idle"
+        self._gs = self._make_gs(cfg)
+        if self._gs is not None:
+            self._gs.start()
+        self._log_event("info", "gs_config", "ground station link "
+                        + (f"{cfg.url} ({cfg.tls.describe()}, "
+                           f"{'upload token' if cfg.upload_token else 'no upload token'})" if cfg else "off"))
+        self._emit_gs_status()
+
     def _on_gs_clock(self, clock: "gs_link.GsClock") -> None:
         self._gs_kind = clock.kind
         if clock.t0_net_ms is not None:
@@ -687,11 +739,16 @@ class RadioWorker(QtCore.QThread):
             self._thrust.set_t0(clock.t0_net_ms)
             host_ms = self._gs.clock.to_host_ms(clock.t0_net_ms) if self._gs is not None else None
             self.launch.gs_clock(None if host_ms is None else host_ms / 1000.0)
+        self._emit_gs_status()
+
+    def _emit_gs_status(self) -> None:
         st = dict(self._gs.status) if self._gs is not None else {"ok": False, "label": "off"}
         net_now = self._gs.clock.now_ms() if self._gs is not None else None
-        st.update(kind=clock.kind, t_rel_s=None if clock.t0_net_ms is None or net_now is None
-                  else (net_now - clock.t0_net_ms) / 1000.0,
-                  tank_source=(self._gs.tank_pressure_source if self._gs is not None else None))
+        t0 = self._gs_t0_net_ms if self._gs_kind != "idle" else None
+        st.update(kind=self._gs_kind, t_rel_s=None if t0 is None or net_now is None
+                  else (net_now - t0) / 1000.0,
+                  tank_source=(self._gs.tank_pressure_source if self._gs is not None else None),
+                  tls=(self._gs.tls.mode if self._gs is not None else None))
         self.gs_status.emit(st)
 
     def _local_t0(self, st) -> None:
@@ -707,7 +764,8 @@ class RadioWorker(QtCore.QThread):
     def _export_launch_file(self, path: str) -> None:
         try:
             out = gs_sd_export.export(Path(path), cal_cfg=self._cal.cfg,
-                                      pressure_role=self._pt_role, firmware=self._firmware)
+                                      pressure_role=self._pt_role, firmware=self._firmware,
+                                      kg50_absent=True if not self._cal.ch0.valid else None)
         except Exception as e:
             self._log_event("error", "gs_export_failed", f"{Path(path).name}: {e}")
             self.status.emit(f"GS-format export failed: {e}")
@@ -741,6 +799,37 @@ def _new_batch() -> dict:
                             "load_kg", "ch0_kg", "psi")}
 
 
+def gs_setup_from_args(args, store: gs_pairing.PairingStore) -> gs_pairing.GsSetup:
+    """--gs and its tokens (manual), the stored pairing and the TLS choices."""
+    return gs_pairing.GsSetup(
+        url_arg=args.gs or None,
+        upload_token_arg=gs_link.read_token(args.gs_upload_token_file, "HTFP_GS_UPLOAD_TOKEN"),
+        view_token=gs_link.read_token(args.gs_token_file),
+        ca_file=args.gs_ca_file, insecure_cli=bool(args.gs_insecure_tls), store=store)
+
+
+def pair_headless(store: gs_pairing.PairingStore, args) -> int:
+    """--gs-pair CODE: pair with --gs, store the pairing, print it (never the token)."""
+    if not args.gs:
+        print("--gs-pair needs --gs http://<station>:3000 (or HTFP_GS_URL)", file=sys.stderr)
+        return 2
+    if args.gs_insecure_tls:
+        print("WARNING: pairing without checking the station's certificate (--gs-insecure-tls)", file=sys.stderr)
+    tls = gs_link.TlsOptions(insecure=bool(args.gs_insecure_tls), ca_file=args.gs_ca_file)
+    try:
+        p = gs_pairing.claim(args.gs, args.gs_pair, device_name=args.gs_device_name or gs_pairing.default_device_name(),
+                             device_id=store.device_id(), tls=tls)
+    except gs_pairing.PairingError as e:
+        print(f"Pairing failed: {e}", file=sys.stderr)
+        return 1
+    store.save(p)
+    print(f"Paired with {p.label()}")
+    print(f"  {p.expiry_text()}")
+    print(f"  certificate: {'pinned SHA-256 ' + p.tls_cert_sha256 if p.tls_cert_sha256 else 'none reported (http)'}")
+    print(f"  stored in {store.path} (mode 0600); start the UI without --gs to use it")
+    return 0
+
+
 def main() -> None:
     profile_default = DEFAULT_PROFILE
     parser = argparse.ArgumentParser(description="HTFP test-fire UI")
@@ -758,7 +847,19 @@ def main() -> None:
                         help="File with a GS view_data token (or HTFP_GS_TOKEN): launch clock without an upload token")
     parser.add_argument("--gs-upload-token-file", default=None,
                         help="File with a GS board data upload token, gsu1.… (or HTFP_GS_UPLOAD_TOKEN): "
-                             "live ingest, launch clock and the launch-file upload; never logged")
+                             "live ingest, launch clock and the launch-file upload; never logged. "
+                             "Manual fallback: pairing stores a token itself")
+    parser.add_argument("--gs-pair", metavar="CODE", default=None,
+                        help="Pair with the station at --gs using the code shown in the GS app "
+                             "(Settings > Ground Station > Pair extra hardware), store it and exit")
+    parser.add_argument("--gs-device-name", default=None,
+                        help="Name this HTFP shows in the station when pairing (default: the host name)")
+    parser.add_argument("--gs-forget", action="store_true", help="Forget the stored pairing and exit")
+    parser.add_argument("--gs-insecure-tls", action="store_true",
+                        help="Do not check the station's https certificate (insecure; logged as a warning)")
+    parser.add_argument("--gs-ca-file", default=None,
+                        help="CA certificate (PEM) to verify the station's https certificate with")
+    parser.add_argument("--gs-pairing-file", default=str(gs_pairing.STORE_PATH), help=argparse.SUPPRESS)
     parser.add_argument("--pt-role", choices=PT_ROLES, default=None,
                         help="What the HTFP PT measures: ox_tank, chamber (the GS chamber PT) or off "
                              "(overrides the saved choice)")
@@ -770,6 +871,13 @@ def main() -> None:
     parser.add_argument("--sim-loss", type=float, default=0.0, help="Simulator block loss fraction (0..1)")
     args, qt_args = parser.parse_known_args()
 
+    store = gs_pairing.PairingStore(Path(args.gs_pairing_file))
+    if args.gs_forget:
+        store.forget()
+        print("Ground station pairing forgotten.")
+        return
+    if args.gs_pair:
+        sys.exit(pair_headless(store, args))
     com_port = str(args.port_positional or args.port).strip()
     profile_path = Path(args.radio_profile)
     baud = args.baud or int(os.environ.get("ANALOG_TEARS_BAUD") or 0) or default_baud(profile_path)
@@ -789,10 +897,8 @@ def main() -> None:
     worker = RadioWorker(com_port=com_port, calibration_path=Path(args.calibration), baudrate=baud,
                          radio_check=not args.no_radio_check, profile_path=profile_path,
                          sim_rate_hz=args.sim_rate_hz or None, sim_loss=args.sim_loss,
-                         pt_role=pt_role_at_start(args.pt_role, args.no_tank_pt), gs_url=args.gs,
-                         gs_token=gs_link.read_token(args.gs_token_file) if args.gs else None,
-                         gs_upload_token=gs_link.read_token(args.gs_upload_token_file, "HTFP_GS_UPLOAD_TOKEN")
-                         if args.gs else None)
+                         pt_role=pt_role_at_start(args.pt_role, args.no_tank_pt),
+                         gs_setup=gs_setup_from_args(args, store))
     win = MainWindow(worker=worker, port_label="SIM" if is_sim_port(com_port) else com_port)
     win.set_filename(args.csv)
     win.set_calibration_filename(str(Path(args.calibration)))

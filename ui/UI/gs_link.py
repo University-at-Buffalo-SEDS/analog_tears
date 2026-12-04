@@ -19,14 +19,27 @@ One background thread (GsClient) does all GS traffic:
 * Launch-file upload: POST /api/board_sd/uploads?filename=… with the raw CSV
   (upload token), retried after network errors, 429 and 5xx; 422 (invalid) is
   final.
+* Backoff: 429 and 503 replies (live and upload) wait retry_after_ms (or the
+  Retry-After header, seconds) before the next try; 409 stream_conflict (another
+  HTFP is streaming to the station) keeps the buffer and retries after
+  retry_after_ms (2 s).
 
-Tokens come from the environment or files and are never logged.
+TLS (https:// station URLs, TlsOptions): verify normally (system CAs, or
+--gs-ca-file); or pin the station's leaf certificate by its SHA-256
+fingerprint (from pairing, gs_pairing.py): accepted iff the fingerprint
+matches, whatever its CA and host name; or ignore the certificate
+(--gs-insecure-tls, logged as a warning). http:// is unchanged.
+
+Tokens come from pairing, the environment or files and are never logged.
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
+import logging
 import os
+import ssl
 import threading
 import time
 import urllib.parse
@@ -41,6 +54,10 @@ MAX_BATCH = 1000
 BUFFER_SAMPLES = 10_000          # ~10 s at 1 kHz; the SD upload is the complete record
 CLOCK_MAX_RTT_MS = 200.0
 CLOCK_SAMPLES = 10
+SETTLE_S = 20.0                  # rows count as network time this long after the clock first synced
+STREAM_CONFLICT_RETRY_MS = 2000.0
+
+log = logging.getLogger("htfp.gs")
 
 
 @dataclass
@@ -124,10 +141,114 @@ class NetworkClock:
                 and self.host_ms() - self.valid_since_host_ms >= seconds * 1000.0)
 
 
+def normalize_fingerprint(text: Optional[str]) -> Optional[str]:
+    """A SHA-256 certificate fingerprint as 64 lower-case hex digits
+    (accepts colons, spaces and upper case); None for an empty value.
+    Raises ValueError for anything else."""
+    if text is None:
+        return None
+    h = "".join(ch for ch in str(text) if ch not in ": \t").lower()
+    if not h:
+        return None
+    if len(h) != 64 or any(ch not in "0123456789abcdef" for ch in h):
+        raise ValueError("a SHA-256 fingerprint is 64 hex digits")
+    return h
+
+
+def short_fingerprint(fp: Optional[str]) -> str:
+    """ab:cd:ef:01…  for display."""
+    if not fp:
+        return "—"
+    return ":".join(fp[i:i + 2] for i in range(0, 8, 2)) + "…" + fp[-4:]
+
+
+@dataclass(frozen=True)
+class TlsOptions:
+    """How an https:// station's certificate is checked.
+
+    insecure: not checked at all (the operator chose "Ignore certificate").
+    pin_sha256: accepted iff the leaf certificate's SHA-256 matches (pairing).
+    Otherwise verified normally, against ca_file when given, else the system CAs."""
+    insecure: bool = False
+    ca_file: Optional[str] = None
+    pin_sha256: Optional[str] = None
+
+    @property
+    def mode(self) -> str:
+        return "insecure" if self.insecure else "pinned" if self.pin_sha256 else "verify"
+
+    def describe(self) -> str:
+        if self.insecure:
+            return "certificate IGNORED (insecure)"
+        if self.pin_sha256:
+            return f"pinned certificate SHA-256 {short_fingerprint(self.pin_sha256)}"
+        if self.ca_file:
+            return f"verified against {Path(self.ca_file).name}"
+        return "verified (system CAs)"
+
+    def context(self) -> ssl.SSLContext:
+        if self.insecure or self.pin_sha256:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE      # the pin is checked after the handshake
+            return ctx
+        return ssl.create_default_context(cafile=self.ca_file)
+
+
+class CertificateMismatch(ssl.SSLCertVerificationError):
+    """The station's certificate is not the pinned one."""
+
+
+class _HttpsConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that records the leaf certificate's SHA-256 and, with a
+    pin, refuses any other certificate."""
+
+    def __init__(self, host, port=None, *, pin_sha256: Optional[str] = None, **kw) -> None:
+        super().__init__(host, port, **kw)
+        self._pin = pin_sha256
+        self.peer_sha256: Optional[str] = None
+
+    def connect(self) -> None:
+        super().connect()
+        der = self.sock.getpeercert(binary_form=True) or b""
+        self.peer_sha256 = hashlib.sha256(der).hexdigest()
+        if self._pin and self.peer_sha256 != self._pin:
+            self.sock.close()
+            self.sock = None
+            raise CertificateMismatch(
+                f"the station's certificate SHA-256 {short_fingerprint(self.peer_sha256)} is not the pinned "
+                f"{short_fingerprint(self._pin)} (re-pair if the station's certificate changed)")
+
+
+def tls_error_label(e: BaseException) -> Optional[str]:
+    """A short status for a TLS failure, None for other errors."""
+    if isinstance(e, CertificateMismatch):
+        return "certificate does not match the paired station (re-pair?)"
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return "certificate not trusted (pair to pin it, give a CA file, or ignore it)"
+    if isinstance(e, ssl.SSLError):
+        return f"TLS error ({getattr(e, 'reason', None) or type(e).__name__})"
+    return None
+
+
+def retry_after_ms(reply: dict, headers: dict, default: float = 0.0) -> float:
+    """retry_after_ms from the reply body, else the Retry-After header (seconds)."""
+    v = (reply or {}).get("retry_after_ms")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+        return float(v)
+    h = (headers or {}).get("retry-after")
+    if h is not None:
+        try:
+            return max(0.0, float(h) * 1000.0)
+        except ValueError:
+            pass
+    return default
+
+
 class _Http:
     """A kept-alive HTTP(S) connection to the GS."""
 
-    def __init__(self, base_url: str, timeout: float = 2.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 2.0, tls: Optional[TlsOptions] = None) -> None:
         u = urllib.parse.urlsplit(base_url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"GS URL must be http(s)://host[:port]: {base_url!r}")
@@ -136,7 +257,10 @@ class _Http:
         self._port = u.port
         self._prefix = u.path.rstrip("/")
         self._timeout = timeout
+        self.tls = tls or TlsOptions()
+        self._ctx: Optional[ssl.SSLContext] = self.tls.context() if self._https else None
         self._conn: Optional[http.client.HTTPConnection] = None
+        self.peer_sha256: Optional[str] = None    # the last https peer's leaf certificate
 
     def request(self, method: str, path: str, token: Optional[str], body: Optional[bytes] = None,
                 content_type: Optional[str] = None, timeout: Optional[float] = None) -> tuple[int, bytes, dict]:
@@ -147,14 +271,23 @@ class _Http:
             headers["Content-Type"] = content_type
         for attempt in (0, 1):
             if self._conn is None:
-                cls = http.client.HTTPSConnection if self._https else http.client.HTTPConnection
-                self._conn = cls(self._host, self._port, timeout=timeout or self._timeout)
+                if self._https:
+                    self._conn = _HttpsConnection(self._host, self._port, timeout=timeout or self._timeout,
+                                                  context=self._ctx, pin_sha256=self.tls.pin_sha256)
+                else:
+                    self._conn = http.client.HTTPConnection(self._host, self._port,
+                                                            timeout=timeout or self._timeout)
             try:
                 self._conn.timeout = timeout or self._timeout
                 self._conn.request(method, self._prefix + path, body=body, headers=headers)
+                if isinstance(self._conn, _HttpsConnection):
+                    self.peer_sha256 = self._conn.peer_sha256
                 r = self._conn.getresponse()
                 data = r.read()
                 return r.status, data, {k.lower(): v for k, v in r.getheaders()}
+            except ssl.SSLCertVerificationError:
+                self.close()        # a certificate does not get better on a retry
+                raise
             except (http.client.HTTPException, OSError):
                 self.close()
                 if attempt:
@@ -170,6 +303,20 @@ class _Http:
             self._conn = None
 
 
+@dataclass(frozen=True)
+class GsConfig:
+    """Everything GsClient needs to reach one station."""
+    url: str
+    upload_token: Optional[str] = None
+    view_token: Optional[str] = None
+    tls: TlsOptions = TlsOptions()
+    station_name: Optional[str] = None
+
+    def __repr__(self) -> str:      # never the tokens
+        return (f"GsConfig(url={self.url!r}, upload_token={'set' if self.upload_token else None}, "
+                f"view_token={'set' if self.view_token else None}, tls={self.tls.mode})")
+
+
 @dataclass
 class LiveSample:
     utc_ms: int
@@ -183,11 +330,17 @@ class GsClient(threading.Thread):
     def __init__(self, base_url: str, *, upload_token: Optional[str], view_token: Optional[str],
                  on_clock: Callable[[GsClock, dict], None],
                  on_upload: Callable[[dict], None] = lambda d: None,
+                 on_status: Callable[[dict], None] = lambda st: None,
                  stream_id: Optional[str] = None, http: Optional[_Http] = None,
+                 tls: Optional[TlsOptions] = None,
                  host_ms: Callable[[], float] = lambda: time.time() * 1000.0,
                  sleep: Optional[Callable[[float], None]] = None) -> None:
         super().__init__(daemon=True, name="gs-client")
-        self._http = http or _Http(base_url)
+        self._http = http or _Http(base_url, tls=tls)
+        self.tls = self._http.tls
+        if self.tls.insecure and base_url.lower().startswith("https:"):
+            log.warning("GS link to %s: the station's TLS certificate is NOT checked (insecure)", base_url)
+        self._on_status = on_status
         self._upload_token = upload_token
         self._view_token = view_token
         self._on_clock = on_clock
@@ -208,6 +361,8 @@ class GsClient(threading.Thread):
         self.tank_pressure_source: Optional[dict] = None
         self.totals = {"accepted": 0, "duplicates": 0, "out_of_range": 0, "refused": 0}
         self._next_view_clock_ms = 0.0
+        self._next_live_ms = 0.0         # not before (host ms): retry_after_ms / stream_conflict
+        self.settle_s = SETTLE_S
 
     # -- called from the worker thread ------------------------------------
     def stop(self) -> None:
@@ -259,7 +414,8 @@ class GsClient(threading.Thread):
 
     def step(self) -> None:
         if self._upload_token:
-            self._post_live()
+            if self._host_ms() >= self._next_live_ms:
+                self._post_live()
         elif self._view_token:
             self._poll_view()
         else:
@@ -267,7 +423,24 @@ class GsClient(threading.Thread):
         self._do_uploads()
 
     def _set_status(self, ok: bool, label: str) -> None:
-        self.status = {"ok": ok, "label": label}
+        new = {"ok": ok, "label": label}
+        if new != self.status:
+            self.status = new
+            try:
+                self._on_status(dict(new))
+            except Exception:
+                pass
+
+    def _unreachable(self, e: BaseException) -> None:
+        self._set_status(False, tls_error_label(e) or f"unreachable ({type(e).__name__})")
+
+    def _connected_label(self) -> str:
+        """Before the clock has settled the batches are heartbeats only."""
+        if self.clock.settled(self.settle_s):
+            return "connected"
+        since = self.clock.valid_since_host_ms
+        left = self.settle_s if since is None else max(0.0, self.settle_s - (self._host_ms() - since) / 1000.0)
+        return f"connected; streaming starts when the station clock is settled (~{left:.0f} s)"
 
     def _timed(self, method: str, path: str, token: Optional[str], body: Optional[bytes] = None,
                content_type: Optional[str] = None):
@@ -291,7 +464,7 @@ class GsClient(threading.Thread):
             status, data, headers, t_send, t_recv = self._timed(
                 "POST", "/api/ingest/live/HTFP", self._upload_token, json.dumps(body).encode(), "application/json")
         except OSError as e:
-            self._set_status(False, f"unreachable ({type(e).__name__})")
+            self._unreachable(e)
             return
         if status in (401, 403):
             self._set_status(False, "sign-in needed" if status == 401 else "no permission")
@@ -299,6 +472,8 @@ class GsClient(threading.Thread):
         try:
             reply = json.loads(data.decode("utf-8")) if data else {}
         except ValueError:
+            reply = {}
+        if not isinstance(reply, dict):
             reply = {}
         if isinstance(reply.get("server_utc_ms"), (int, float)):
             self.clock.add(t_send, t_recv, reply["server_utc_ms"])
@@ -317,7 +492,7 @@ class GsClient(threading.Thread):
             self.totals[k] += int(reply.get(k) or 0)
         code = reply.get("code")
         if status == 200:
-            self._set_status(True, "streaming" if batch else "connected")
+            self._set_status(True, "streaming" if batch else self._connected_label())
         elif status == 409 and code == "clock_skew":
             # Our clock is off: drop what was sent with it, resync from this reply.
             with self._lock:
@@ -328,8 +503,15 @@ class GsClient(threading.Thread):
             self._set_status(False, "clock skew; resyncing")
         elif status == 409 and code == "not_primary":
             self._set_status(False, "not the primary station")
+        elif status == 409 and code == "stream_conflict":
+            # Only one HTFP streams at a time: keep the buffer, take over once
+            # the other has been silent (retry_after_ms, 2 s).
+            self._next_live_ms = self._host_ms() + retry_after_ms(reply, headers, STREAM_CONFLICT_RETRY_MS)
+            self._set_status(False, "another HTFP is streaming to this station; retrying")
         elif status in (429, 503):
-            self._set_status(True, "GS busy; resending")  # keep the buffer, resend next time
+            # Keep the buffer; resend after retry_after_ms (or Retry-After).
+            self._next_live_ms = self._host_ms() + retry_after_ms(reply, headers)
+            self._set_status(True, "GS busy; resending")
         elif status in (400, 413):
             with self._lock:
                 self._live.clear()
@@ -356,7 +538,7 @@ class GsClient(threading.Thread):
                     self._next_view_clock_ms = t_recv + (6000.0 if len(self.clock._samples) >= 5 else 0.0)
             status, data, _, _, t_recv = self._timed("GET", "/api/launch_clock", self._view_token)
         except (OSError, ValueError, KeyError) as e:
-            self._set_status(False, f"unreachable ({type(e).__name__})")
+            self._unreachable(e)
             return
         if status in (401, 403):
             self._set_status(False, "sign-in needed" if status == 401 else "no permission")
@@ -385,16 +567,20 @@ class GsClient(threading.Thread):
             status, data, headers = self._http.request("POST", f"/api/board_sd/uploads?{q}", self._upload_token,
                                                        body, "text/csv", timeout=60.0)
         except OSError as e:
-            self._retry(path, 10.0, f"unreachable ({type(e).__name__}); retrying")
+            self._retry(path, 10.0, f"{tls_error_label(e) or 'unreachable (' + type(e).__name__ + ')'}; retrying")
             return
         try:
             reply = json.loads(data.decode("utf-8"))
         except ValueError:
             reply = {"message": data.decode("utf-8", "replace")[:200]}
+        if not isinstance(reply, dict):
+            reply = {"message": str(reply)[:200]}
         if status in (200, 202, 422):
             self._on_upload({"file": path.name, "http": status, **reply})
         elif status in (429, 507) or status >= 500:
-            self._retry(path, 30.0 if status == 429 else 10.0, f"HTTP {status}; retrying")
+            default = 30_000.0 if status == 429 else 10_000.0
+            wait = retry_after_ms(reply, headers, default) if status in (429, 503) else default
+            self._retry(path, wait / 1000.0, f"HTTP {status}; retrying")
         else:
             self._on_upload({"file": path.name, "http": status, "status": "error",
                              "message": reply.get("message") or f"HTTP {status}"})

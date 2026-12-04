@@ -16,6 +16,7 @@ import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
+import gs_panel
 import theme as T
 import ui_settings
 from theme import Metric, button, card, label, set_prop
@@ -176,6 +177,8 @@ class MainWindow(QtWidgets.QMainWindow):
         side_l.addWidget(self._build_recording())
         side_l.addWidget(self._build_launch())
         side_l.addWidget(self._build_calibration())
+        self.gs_section = gs_panel.GsSection(worker, lambda t, x: self._confirm(t, x))
+        side_l.addWidget(self.gs_section.frame)
         side_l.addWidget(self._build_config())
         side_l.addStretch(1)
         side.setWidget(side_w)
@@ -274,7 +277,8 @@ class MainWindow(QtWidgets.QMainWindow):
             ("vdda", "VDDA", "STM32 analog supply from VREFINT"),
             ("fs", "AD7193 FS", "Filter word: lower is faster and noisier"),
             ("fw", "Firmware", "From HELLO"),
-            ("gs", "Ground station", "GS launch clock: its launch opens the launch file (--gs)"),
+            ("gs", "Ground station", "GS link: live data, launch clock (its launch opens the launch file) "
+                                     "and network time; set up under Ground station"),
         ]
         cols = 7
         for i, (key, title, tip) in enumerate(spec):
@@ -631,6 +635,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if st.get("ok") and st.get("kind") != "idle" and rel is not None:
             label = f"T{'+' if rel >= 0 else '-'}{abs(rel):.0f} s · {label}"
         self.metrics["gs"].set(label, "ok" if st.get("ok") else "danger")
+        self.gs_section.on_status(st)
         src = st.get("tank_source") or {}
         if src:
             tip = f"Fire tank pressure: {src.get('source')} ({src.get('reason')})"

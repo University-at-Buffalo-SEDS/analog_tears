@@ -8,6 +8,7 @@ import math
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -100,6 +101,7 @@ class FakeGs(http.server.ThreadingHTTPServer):
         self.launch_clock = {"kind": "idle", "anchor_timestamp_ms": None, "duration_ms": None}
         self.busy_next = 0
         self.upload_status = 202
+        self.next_replies = []             # [(status, body, headers)] for the next ingest POSTs
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -108,9 +110,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, obj):
+    def _send(self, code, obj, headers=None):
         body = json.dumps(obj).encode()
         self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -126,6 +130,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/ingest/live/HTFP":
             req = json.loads(body)
             assert req["schema"] == "gs26.htfp-live.v1" and req["source"] == "HTFP"
+            gs.posts = getattr(gs, "posts", 0) + 1
+            if gs.next_replies:
+                code, obj, headers = gs.next_replies.pop(0)
+                return self._send(code, obj, headers)
             if gs.busy_next:
                 gs.busy_next -= 1
                 return self._send(503, {"status": "error", "code": "busy", "retry_after_ms": 100,
@@ -160,6 +168,7 @@ class Client(unittest.TestCase):
                             on_upload=self.uploads.append, stream_id="htfp-test")
 
     def tearDown(self):
+        self.c._http.close()
         self.gs.shutdown()
         self.gs.server_close()
 
@@ -167,7 +176,9 @@ class Client(unittest.TestCase):
         self.c.step()
         self.assertTrue(self.c.clock.valid)
         self.assertAlmostEqual(self.c.clock.offset_ms, 5000, delta=50)
-        self.assertEqual(self.c.status["label"], "connected")
+        # Heartbeats only until the clock has settled (~20 s): the UI says so.
+        self.assertEqual(self.c.status["label"],
+                         "connected; streaming starts when the station clock is settled (~20 s)")
         now = self.c.clock.now_ms()
         self.gs.launch_clock = {"kind": "t_minus", "anchor_timestamp_ms": now - 2000, "duration_ms": 10_000}
         self.c.step()
@@ -182,6 +193,9 @@ class Client(unittest.TestCase):
         self.gs.busy_next = 1
         self.c.step()                       # 503: kept
         self.assertEqual(self.c.status["label"], "GS busy; resending")
+        self.c.step()                       # within retry_after_ms (100): not sent yet
+        self.assertEqual(self.gs.batches, [b for b in self.gs.batches if not b["samples"]])
+        time.sleep(0.12)
         self.c.step()                       # sent
         sent = [s for b in self.gs.batches for s in b["samples"]]
         self.assertEqual([s["utc_ms"] for s in sent], [t + i for i in range(5)])
@@ -252,6 +266,78 @@ class Client(unittest.TestCase):
         self.assertEqual(self.gs.uploads[0][0], "HTFP_LAUNCH_0001.CSV")
         self.assertEqual(self.gs.uploads[0][1], (FIX / "HTFP_LAUNCH_0001.CSV").read_bytes())
         self.assertEqual((self.uploads[-1]["http"], self.uploads[-1]["status"]), (202, "pending"))
+
+    def test_stream_conflict_keeps_the_buffer_and_waits_retry_after(self):
+        shift = [0.0]
+        self.c._http.close()
+        self.c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="gsu1.test",
+                            view_token=None, on_clock=lambda c, s: None, stream_id="htfp-test",
+                            host_ms=lambda: time.time() * 1000.0 + shift[0])
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t + i, 1.0, 5.0, 1.0, 600.0) for i in range(3)])
+        fx = json.loads((FIX / "htfp-live-reply-stream-conflict.json").read_text())
+        self.gs.next_replies.append((409, fx, {}))
+        self.c.step()
+        self.assertEqual(self.c.status, {"ok": False,
+                                         "label": "another HTFP is streaming to this station; retrying"})
+        self.assertEqual(len(self.c._live), 3)                  # kept
+        posts = self.gs.posts
+        self.c.step()                                            # within retry_after_ms 2000: nothing sent
+        self.assertEqual(self.gs.posts, posts)
+        shift[0] += 2100
+        self.c.step()
+        self.assertEqual([s["utc_ms"] for s in self.gs.batches[-1]["samples"]], [t, t + 1, t + 2])
+        self.assertEqual(self.c.status["label"], "streaming")
+
+    def test_busy_honours_the_retry_after_header(self):
+        shift = [0.0]
+        self.c._http.close()
+        self.c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="gsu1.test",
+                            view_token=None, on_clock=lambda c, s: None, stream_id="htfp-test",
+                            host_ms=lambda: time.time() * 1000.0 + shift[0])
+        self.gs.next_replies.append((429, {"status": "error", "code": "rate_limited"}, {"Retry-After": "1"}))
+        self.c.step()
+        self.assertEqual(self.c.status["label"], "GS busy; resending")
+        posts = self.gs.posts
+        shift[0] += 900
+        self.c.step()
+        self.assertEqual(self.gs.posts, posts)
+        shift[0] += 200
+        self.c.step()
+        self.assertEqual(self.gs.posts, posts + 1)
+
+    def test_gs_reply_fixtures_decode(self):
+        """Every reply fixture of the GS contract, through the client."""
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        chamber = json.loads((FIX / "htfp-live-reply-chamber.json").read_text())
+        self.c.pressure_role = "chamber"
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 300.0)])
+        self.gs.next_replies.append((200, chamber, {}))
+        self.c.step()
+        self.assertEqual(self.c.status, {"ok": True, "label": "streaming"})
+        self.assertEqual(self.c.tank_pressure_source["htfp"], "disabled_at_source")
+        self.assertEqual(self.c.totals["accepted"], chamber["accepted"])
+        for name, code in (("htfp-live-reply-invalid.json", "invalid_json"),
+                           ("htfp-live-reply-role-contradiction.json", "pressure_role")):
+            fx = json.loads((FIX / name).read_text())
+            self.assertEqual(fx["code"], code)
+            self.c.queue_samples([G.LiveSample(t + 10, 1.0, 5.0, 1.0, 300.0)])
+            self.gs.next_replies.append((400, fx, {}))
+            self.c.step()
+            self.assertEqual(self.c.status, {"ok": False, "label": f"refused ({code})"}, name)
+            self.assertEqual(len(self.c._live), 0, name)          # a 400 is not resent
+            t += 100
+        conflict = json.loads((FIX / "htfp-live-reply-stream-conflict.json").read_text())
+        self.assertEqual((conflict["code"], conflict["retry_after_ms"], conflict["last_accepted_utc_ms"]),
+                         ("stream_conflict", 2000, None))
+        self.assertEqual(G.retry_after_ms(conflict, {}), 2000.0)
+        st = json.loads((FIX / "htfp-live-status.json").read_text())
+        for k in ("connected", "stream_id", "pressure_role", "kg50_absent", "tank_pressure_disabled",
+                  "tank_pressure_source", "chamber_pressure_source", "totals", "refused", "batches"):
+            self.assertIn(k, st)
+        self.assertEqual(st["source"], "HTFP")
 
     def test_bad_token_is_reported_not_logged(self):
         c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="wrong",
@@ -341,6 +427,47 @@ class SdExport(unittest.TestCase):
         self.assertEqual(chan(mine), chan(ex))
         self.assertEqual({l.split(",")[2] for l in mine if not l.startswith("#")} - {"sensor"},
                          {l.split(",")[2] for l in ex if not l.startswith("#")} - {"sensor"})
+
+    def make_no_kg50_csv(self, d: Path):
+        rows = R.RowBuilder()
+        lines = [R.CSV_HEADER_LINE]
+
+        class S:
+            pass
+        for i in range(6):
+            s = S()
+            s.utc_us = 1_800_000_000_000_000 + i * 1000
+            s.synced, s.board_us, s.block_seq = True, 50_000_000 + i * 1000, 3
+            s.channel = i % 2
+            s.volts = 0.01 if s.channel else -0.001
+            s.iadc = 2048
+            lines.append(rows.line(s, 223.0, 600.0, 2, 3, 223.0, float("nan"), "network"))
+        p = d / "HTF_LAUNCH_20270115_080000_002.csv"
+        p.write_text("".join(lines))
+        return p
+
+    def check_kg50_absent(self, out):
+        lines = out.read_text().splitlines()
+        fmt = lines[1]
+        self.assertTrue(fmt.startswith("# seds-sd,format=external,version=1,board=HTFP"))
+        self.assertIn(",kg50_absent=1", fmt)
+        records = next(l for l in lines if l.startswith("# seds-sd-records,"))
+        self.assertNotIn("kg50_v", records)
+        self.assertIn("kg1000_v:v=kg", records)
+        self.assertFalse(any(l.startswith("# channel=kg50_v") for l in lines))
+        body = [l for l in lines if not l.startswith("#")][1:]
+        self.assertFalse(any(",kg50_v," in l for l in body))
+        self.assertTrue(any(",kg1000_v," in l for l in body))
+
+    def test_without_kg50_the_file_says_kg50_absent(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.check_kg50_absent(X.export(self.make_no_kg50_csv(Path(d))))          # decided from the rows
+            self.check_kg50_absent(X.export(self.make_launch_csv(Path(d)), kg50_absent=True))  # told
+            # With a calibrated KG50 nothing changes.
+            lines = X.export(self.make_launch_csv(Path(d))).read_text().splitlines()
+            self.assertNotIn("kg50_absent", lines[1])
+            self.assertTrue(any(l.startswith("# channel=kg50_v") for l in lines))
+
 
 class GsWindow(unittest.TestCase):
     def setUp(self):
