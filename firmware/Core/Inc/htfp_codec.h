@@ -36,6 +36,10 @@ enum {
 #define HTFP_BLOCK_FLAG_DROPPED 0x02u
 #define HTFP_BLOCK_FLAG_TIME_SYNC 0x04u
 #define HTFP_BLOCK_FLAG_NO_PRESSURE 0x08u /* the pressure stream is left out */
+/* Which channel's conversions had the AD7193 ERR bit (fw 2.1+); AD_ERROR is
+ * still set whenever either is. */
+#define HTFP_BLOCK_FLAG_AD_ERROR_CH0 0x10u
+#define HTFP_BLOCK_FLAG_AD_ERROR_CH1 0x20u
 
 uint16_t htfp_crc16(const uint8_t *data, size_t len, uint16_t crc);
 

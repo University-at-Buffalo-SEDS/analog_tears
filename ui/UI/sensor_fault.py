@@ -132,9 +132,27 @@ class FaultQualifier:
         return None
 
 
-def block_ad_verdicts(block: P.DataBlock, volts: Sequence[float]) -> list[tuple[bool, str]]:
-    """(bad, reason) per conversion of a block, for its AD7193 channel."""
+def block_ad_verdicts(block: P.DataBlock, volts: Sequence[float],
+                      channels: Optional[Sequence[int]] = None) -> list[tuple[bool, str]]:
+    """(bad, reason) per conversion of a block, for its AD7193 channel.
+
+    With firmware 2.1+ (`channels` given) the block says which channel had
+    the ERR bit, so only that channel's conversions are bad: an unplugged
+    1000 kg cell no longer faults a connected 50 kg cell. Older firmware has
+    one ERR flag per block: a railed conversion takes it, otherwise every
+    conversion in the block is bad."""
     railed = [abs(v) >= AD_RAIL_V for v in volts]
+    if channels is not None:
+        err = {0: bool(block.flags & P.BLOCK_FLAG_AD_ERROR_CH0), 1: bool(block.flags & P.BLOCK_FLAG_AD_ERROR_CH1)}
+        out = []
+        for r, ch in zip(railed, channels):
+            if r:
+                out.append((True, "railed"))
+            elif err.get(ch, False):
+                out.append((True, "ad_error"))
+            else:
+                out.append((False, ""))
+        return out
     if block.flags & P.BLOCK_FLAG_AD_ERROR and not any(railed):
         return [(True, "ad_error")] * len(volts)
     return [(r, "railed" if r else "") for r in railed]
@@ -197,6 +215,8 @@ class SensorHealth:
 
     def __init__(self) -> None:
         self.q = {c: FaultQualifier() for c in CHANNELS}
+        # Set from the board's HELLO: firmware 2.1+ flags AD7193 errors per channel.
+        self.per_channel_errors = False
 
     def faulted(self, channel: str) -> bool:
         return self.q[channel].faulted
@@ -210,7 +230,8 @@ class SensorHealth:
 
     def feed_block(self, block: P.DataBlock, samples, state: int,
                    pt_on: bool = True) -> tuple[list[bool], list[bool], list[Transition]]:
-        ad = block_ad_verdicts(block, [s.volts for s in samples])
+        ad = block_ad_verdicts(block, [s.volts for s in samples],
+                               [s.channel for s in samples] if self.per_channel_errors else None)
         has_pt = pt_on and any(s.iadc is not None for s in samples)
         pt = block_pt_verdicts([s.iadc for s in samples], state == STATE_IDLE) if has_pt else \
             [(None, "")] * len(samples)

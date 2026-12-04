@@ -27,6 +27,10 @@ typedef struct {
   void *data_ctx;
   uint64_t last_byte_ns; /* for the +++ guard time */
   int guard_ok;
+  /* Bytes received over the air while in command mode (another radio
+   * streaming at us): put in front of every reply, as on the bench. */
+  const char *noise;
+  size_t noise_len;
 } fake_sik_t;
 
 #define FAKE_SIK_GUARD_NS 1000000000ull
@@ -41,6 +45,7 @@ static inline uint32_t fake_sik_speed_baud(int code)
 
 static inline void fake_sik_say(fake_sik_t *f, const char *s)
 {
+  for (size_t i = 0; i < f->noise_len; ++i) f->rx[f->rx_tail++ % sizeof f->rx] = f->noise[i];
   while (*s) f->rx[f->rx_tail++ % sizeof f->rx] = *s++;
 }
 

@@ -367,7 +367,7 @@ class SimBoard:
             self._send_status(now)
             self._next_status_t = now + 0.2
         if now >= self._next_hello_t:
-            self._send(P.T_HELLO, encode_hello(2, 0, self.radio_result, 115200, self.profile))
+            self._send(P.T_HELLO, encode_hello(2, 1, self.radio_result, 115200, self.profile))
             self._next_hello_t = now + 10.0
 
     # As the firmware (HTFP_SYNC_STALE_US in firmware/Core/Inc/htfp_logic.h).
@@ -394,6 +394,11 @@ class SimBoard:
             flags |= P.BLOCK_FLAG_NO_PRESSURE
         if any(c[4] for c in conv):
             flags |= P.BLOCK_FLAG_AD_ERROR
+            # fw 2.1: which channel had the ERR bit.
+            if any(c[4] and c[1] == 0 for c in conv):
+                flags |= P.BLOCK_FLAG_AD_ERROR_CH0
+            if any(c[4] and c[1] == 1 for c in conv):
+                flags |= P.BLOCK_FLAG_AD_ERROR_CH1
         if self._flag_dropped:
             flags |= P.BLOCK_FLAG_DROPPED
             self._flag_dropped = False

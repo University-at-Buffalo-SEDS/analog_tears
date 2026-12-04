@@ -447,6 +447,7 @@ class RadioWorker(QtCore.QThread):
                         elif ev.kind == "hello":
                             h = ev.value
                             self._firmware = f"htfp-{h.fw_major}.{h.fw_minor}"
+                            self._health.per_channel_errors = (h.fw_major, h.fw_minor) >= (2, 1)
                             self.hello.emit(h)
                             self._log_event("info", "hello", f"fw {ev.value.fw_major}.{ev.value.fw_minor}",
                                             extra={"radio_result": ev.value.radio_result, "baud": ev.value.baud,

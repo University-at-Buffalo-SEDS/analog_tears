@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define HTFP_FW_MAJOR 2u
-#define HTFP_FW_MINOR 0u
+#define HTFP_FW_MINOR 1u
 
 /* AD7193 filter word at boot (output rate ~ 4800/FS Hz before channel
  * switching; FS 2 gives ~600 conversions/s over the two channels). */

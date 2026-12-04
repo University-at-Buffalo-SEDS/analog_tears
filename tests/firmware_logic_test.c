@@ -133,6 +133,17 @@ static void test_sik(void)
   f.m.banner = "RFD ASYNC 4.03 on RFD900X2";
   CHECK(rfd_sik_check(&io, &profile, NULL) == RFD_NOT_SIK);
 
+  /* Air data from the other radio lands in front of every reply (frame
+   * bytes, a NUL included): OK and the parameters are still recognised. */
+  static const char noise[] = {(char)0xA5, 0x5A, (char)0x82, 0x00, 0x08, 0x41};
+  fake_init(&f, 115200, 115, 64, 47);
+  f.m.noise = noise;
+  f.m.noise_len = sizeof noise;
+  CHECK(rfd_sik_check(&io, &profile, &found) == RFD_FIXED && found == 115200);
+  CHECK(fp(&f, saved, "AIR_SPEED")->value == 250 && !f.m.cmd_mode);
+  f.m.noise_len = 0;
+  CHECK(rfd_sik_check(&io, &profile, NULL) == RFD_OK);
+
   /* Nothing answers. */
   fake_init(&f, 9600, 9, 250, 47);
   CHECK(rfd_sik_check(&io, &profile, &found) == RFD_NO_MODEM && found == 0 && f.host_baud == 115200);

@@ -28,6 +28,9 @@ IADC_WIDTH = 12
 RICE_ESCAPE_Q = 16
 
 BLOCK_FLAG_AD_ERROR = 0x01
+# fw 2.1+: which channel's conversions had the AD7193 ERR bit.
+BLOCK_FLAG_AD_ERROR_CH0 = 0x10
+BLOCK_FLAG_AD_ERROR_CH1 = 0x20
 BLOCK_FLAG_DROPPED = 0x02
 BLOCK_FLAG_TIME_SYNC = 0x04
 BLOCK_FLAG_NO_PRESSURE = 0x08  # tank PT turned off: no pressure stream

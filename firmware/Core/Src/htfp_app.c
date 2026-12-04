@@ -252,6 +252,8 @@ static void on_conversion(void)
   const uint8_t ch = status & 0x0Fu;
   if (status & 0x40u) { /* ERR */
     g_block.flags |= HTFP_BLOCK_FLAG_AD_ERROR;
+    if (ch == 0u) g_block.flags |= HTFP_BLOCK_FLAG_AD_ERROR_CH0;
+    else if (ch == 1u) g_block.flags |= HTFP_BLOCK_FLAG_AD_ERROR_CH1;
     if (g_ad_errors < 0xFFFFu) g_ad_errors++;
   }
   if (ch > 1u) return; /* only CH0/CH1 are enabled */
@@ -443,6 +445,11 @@ void htfp_app_init(void)
                                    targets, RFD_PROFILE_TARGET_COUNT, RFD_PROFILE_GUARD_MS,
                                    RFD_PROFILE_REPLY_MS};
     g_radio_result = (uint8_t)rfd_sik_check(htfp_uart_modem_io(), &profile, NULL);
+    if (g_radio_result == RFD_NO_MODEM) {
+      /* Powered up together, the radio may still be booting: once more. */
+      HAL_Delay(1500u);
+      g_radio_result = (uint8_t)rfd_sik_check(htfp_uart_modem_io(), &profile, NULL);
+    }
   }
 #endif
 

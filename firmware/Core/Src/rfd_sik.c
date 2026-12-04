@@ -33,7 +33,7 @@ static int read_line(const rfd_io_t *io, char *buf, size_t cap, uint32_t timeout
       if (n == 0) return -1;
       break;
     }
-    if (c == '\r') continue;
+    if (c == '\r' || c == 0) continue; /* a NUL from air data would end the string */
     if (c == '\n') {
       if (n == 0) continue;
       break;
@@ -44,12 +44,15 @@ static int read_line(const rfd_io_t *io, char *buf, size_t cap, uint32_t timeout
   return (int)n;
 }
 
-/* Wait for a line equal to "OK" (skipping the command echo). */
+/* Wait for a line ending in "OK" (skipping the command echo). Data the
+ * other radio sends over the air can land in front of the reply on the same
+ * line, so only the end of the line counts. */
 static bool expect_ok(const rfd_io_t *io, uint32_t timeout_ms)
 {
   char line[RFD_LINE_LEN];
-  while (read_line(io, line, sizeof line, timeout_ms) >= 0)
-    if (strcmp(line, "OK") == 0) return true;
+  int n;
+  while ((n = read_line(io, line, sizeof line, timeout_ms)) >= 0)
+    if (n >= 2 && strcmp(line + n - 2, "OK") == 0) return true;
   return false;
 }
 
@@ -86,9 +89,10 @@ static bool parse_int(const char *s, int32_t *out)
   return true;
 }
 
-/* "S3:NETID=25" */
+/* "S3:NETID=25" (air data may precede it on the line) */
 static void parse_param(const char *line)
 {
+  while (*line && !(line[0] == 'S' && line[1] >= '0' && line[1] <= '9')) ++line;
   if (line[0] != 'S' || g_param_count >= RFD_MAX_PARAMS) return;
   const char *p = line + 1;
   unsigned reg = 0;

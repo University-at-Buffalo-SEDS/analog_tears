@@ -106,6 +106,29 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(F.block_ad_verdicts(block, [s.volts for s in samples]),
                          [(True, "ad_error"), (True, "ad_error")])
 
+    def test_fw21_per_channel_err_faults_only_its_channel(self):
+        # The bench: 1000 kg (ch1) unplugged and erroring, 50 kg (ch0) connected.
+        # fw 2.1 says which channel had ERR, so ch0 stays good.
+        block, samples = make_block(0, 0, [(0, ok_code()), (1, ok_code()), (0, ok_code()), (1, ok_code())],
+                                    [1600] * 4, flags=P.BLOCK_FLAG_AD_ERROR | P.BLOCK_FLAG_AD_ERROR_CH1)
+        v = F.block_ad_verdicts(block, [s.volts for s in samples], [s.channel for s in samples])
+        self.assertEqual(v, [(False, ""), (True, "ad_error"), (False, ""), (True, "ad_error")])
+        # A railed conversion is bad even without its channel's flag.
+        block, samples = make_block(0, 0, [(0, ok_code()), (1, 0)], [1600] * 2, flags=0)
+        v = F.block_ad_verdicts(block, [s.volts for s in samples], [s.channel for s in samples])
+        self.assertEqual(v, [(False, ""), (True, "railed")])
+        # SensorHealth uses it once the HELLO says 2.1.
+        h = F.SensorHealth()
+        h.per_channel_errors = True
+        t = 0
+        for _ in range(200):
+            block, samples = make_block(t, t, [(0, ok_code()), (1, ok_code())], [1600] * 2,
+                                        flags=P.BLOCK_FLAG_AD_ERROR | P.BLOCK_FLAG_AD_ERROR_CH1)
+            h.feed_block(block, samples, 0)
+            t += 10_000
+        self.assertFalse(h.q["ch0"].faulted)
+        self.assertTrue(h.q["ch1"].faulted)
+
     def test_near_but_inside_full_scale_is_good(self):
         block, samples = make_block(0, 0, [(1, ok_code(0.97 * C.AD_FULL_SCALE_V))], [1600])
         self.assertEqual(F.block_ad_verdicts(block, [s.volts for s in samples]), [(False, "")])
