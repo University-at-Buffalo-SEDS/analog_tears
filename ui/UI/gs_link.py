@@ -54,6 +54,7 @@ MAX_BATCH = 1000
 BUFFER_SAMPLES = 10_000          # ~10 s at 1 kHz; the SD upload is the complete record
 CLOCK_MAX_RTT_MS = 200.0
 CLOCK_SAMPLES = 10
+STREAMING_HOLD_MS = 2000.0        # "streaming" while a batch with samples went out this recently
 SETTLE_S = 20.0                  # rows count as network time this long after the clock first synced
 STREAM_CONFLICT_RETRY_MS = 2000.0
 
@@ -362,6 +363,7 @@ class GsClient(threading.Thread):
         self.totals = {"accepted": 0, "duplicates": 0, "out_of_range": 0, "refused": 0}
         self._next_view_clock_ms = 0.0
         self._next_live_ms = 0.0         # not before (host ms): retry_after_ms / stream_conflict
+        self._last_samples_ms: Optional[float] = None  # host ms of the last 200 with samples
         self.settle_s = SETTLE_S
 
     # -- called from the worker thread ------------------------------------
@@ -492,7 +494,13 @@ class GsClient(threading.Thread):
             self.totals[k] += int(reply.get(k) or 0)
         code = reply.get("code")
         if status == 200:
-            self._set_status(True, "streaming" if batch else self._connected_label())
+            # The radio delivers blocks in bursts, so a 150 ms post can find
+            # nothing new while the stream is fine: hold "streaming" briefly.
+            if batch:
+                self._last_samples_ms = t_recv
+            recent = (self._last_samples_ms is not None
+                      and t_recv - self._last_samples_ms <= STREAMING_HOLD_MS)
+            self._set_status(True, "streaming" if recent else self._connected_label())
         elif status == 409 and code == "clock_skew":
             # Our clock is off: drop what was sent with it, resync from this reply.
             with self._lock:
