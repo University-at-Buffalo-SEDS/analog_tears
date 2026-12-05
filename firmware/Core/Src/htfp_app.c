@@ -21,6 +21,9 @@ extern SPI_HandleTypeDef hspi1;
 #define AD_WATCHDOG_MS 250u
 #define AD_RESTART_BACKOFF_MS 5000u /* a restart blocks ~0.9 s; never back to back */
 #define AD_TEMP_TIMEOUT_MS 50u
+/* After a failed temperature read: try again this much later, not every
+ * period (a railed reference fails it every time). */
+#define AD_TEMP_RETRY_MS 60000u
 
 /* Battery divider calibration (unchanged from the old firmware):
  * ADC 1577 -> 14 V, ADC 1464 -> 13 V, then a gain and offset trim. */
@@ -168,7 +171,7 @@ static bool wait_rdy_low(uint32_t timeout_ms)
  * continuous read, one single conversion of the temperature sensor, then
  * restore the load-cell setup. A few ms without load-cell samples; any
  * failure falls back to the full restart. */
-static void ad_read_temperature(void)
+static bool ad_read_temperature(void)
 {
   HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);
   bool ok = wait_rdy_low(AD_TEMP_TIMEOUT_MS);
@@ -181,18 +184,22 @@ static void ad_read_temperature(void)
   ok = ok && AD7193_WriteReg(&g_ad, AD7193_CONFIG_REG_ADDR, temp_config) == HAL_OK &&
        AD7193_WriteReg(&g_ad, AD7193_MODE_REG_ADDR, ad_mode_word(1u, g_ad_fs)) == HAL_OK; /* single */
   uint32_t code = 0;
+  bool temp_ok = false;
   if (ok) {
     HAL_GPIO_WritePin(ADC_CS_GPIO_Port, ADC_CS_Pin, GPIO_PIN_RESET);
-    ok = wait_rdy_low(AD_TEMP_TIMEOUT_MS);
-    if (ok) {
+    temp_ok = wait_rdy_low(AD_TEMP_TIMEOUT_MS);
+    if (temp_ok) {
       uint8_t tx[5] = {0x58, 0, 0, 0, 0}, rx[5];
-      ok = HAL_SPI_TransmitReceive(&hspi1, tx, rx, 5, 10) == HAL_OK;
+      temp_ok = HAL_SPI_TransmitReceive(&hspi1, tx, rx, 5, 10) == HAL_OK;
       code = ((uint32_t)rx[1] << 16) | ((uint32_t)rx[2] << 8) | rx[3];
     }
+    /* A railed code is no temperature (e.g. the reference is down). */
+    temp_ok = temp_ok && code != 0u && code != 0xFFFFFFu;
     /* CS stays low: the driver never raises it (continuous read needs that). */
   }
-  /* Restore the load-cell configuration and continuous read. */
-  ok = ok && AD7193_WriteReg(&g_ad, AD7193_CONFIG_REG_ADDR, ad_config_word()) == HAL_OK &&
+  /* Restore the load-cell configuration and continuous read, whatever the
+   * temperature read did: only a failed restore needs the full restart. */
+  ok = AD7193_WriteReg(&g_ad, AD7193_CONFIG_REG_ADDR, ad_config_word()) == HAL_OK &&
        AD7193_WriteReg(&g_ad, AD7193_MODE_REG_ADDR, ad_mode_word(0u, g_ad_fs)) == HAL_OK;
   if (ok) {
     const uint8_t cread = 0x5C;
@@ -200,18 +207,22 @@ static void ad_read_temperature(void)
     ok = HAL_SPI_Transmit(&hspi1, (uint8_t *)&cread, 1, 10) == HAL_OK; /* CS stays low */
   }
   g_pending_flags |= HTFP_BLOCK_FLAG_DROPPED; /* the stream has a short gap */
-  if (ok && code) {
+  if (temp_ok) {
     /* Bipolar, gain 1: K = (code - 0x800000) / 2815 - 273 (datasheet). */
     const float c = ((float)((int32_t)code - 0x800000) / 2815.0f) - 273.0f;
     g_ad_temp_c10 = (int16_t)(c * 10.0f);
+  } else {
+    g_ad_temp_c10 = TEMP_UNKNOWN;
+  }
+  if (ok) {
     g_drdy = 0;
     __HAL_GPIO_EXTI_CLEAR_IT(DATA_READY_Pin);
     HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
     g_last_drdy_ms = HAL_GetTick();
   } else {
-    g_ad_temp_c10 = TEMP_UNKNOWN;
     ad_restart();
   }
+  return temp_ok;
 }
 
 /* ---------------------------------------------------------------- blocks */
@@ -493,7 +504,7 @@ void htfp_app_poll(void)
     g_ad_temp_due_ms = now + HTFP_AD7193_TEMP_PERIOD_MS;
     if (g_seq.state == HTFP_STATE_IDLE) {
       block_flush();
-      ad_read_temperature();
+      if (!ad_read_temperature()) g_ad_temp_due_ms = now + AD_TEMP_RETRY_MS;
     }
   }
 #endif
