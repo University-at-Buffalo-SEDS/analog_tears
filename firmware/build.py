@@ -35,6 +35,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import seds_stlink  # noqa: E402  (seds_stlink.py: which ST-Link to flash with)
+
+# STM32 device ID of the HTFP's MCU (STM32F103C8, medium density): the
+# CubeProgrammer flash refuses any other target.
+EXPECTED_DEVICE_ID = 0x410
+
 
 # ---------------------------
 # UI / formatting (emoji-safe)
@@ -387,17 +394,30 @@ def flash_dfu(ui: UI, bin_path: Path, addr: str) -> None:
     run(ui, ["dfu-util", "-a", "0", "-s", addr, "-D", str(bin_path)])
 
 
-def flash_st_flash(ui: UI, bin_path: Path, addr: str, reset: bool) -> None:
+def flash_st_flash(ui: UI, bin_path: Path, addr: str, reset: bool, serial: Optional[str] = None) -> None:
     # st-flash comes from stlink tools
     if which("st-flash") is None:
         raise FriendlyError("st-flash not found.\n"
                             "Install STLink tools (stlink). On Ubuntu: apt-get install stlink-tools. "
                             "On macOS: brew install stlink.")
     cmd = ["st-flash", "--freq", str(ST_FLASH_FREQ_KHZ)]
+    if serial:
+        cmd += ["--serial", serial]
     if reset:
         cmd.append("--reset")
     cmd += ["write", str(bin_path), addr]
     run(ui, cmd)
+
+
+def verify_stm32_target(exe: str, connect: str) -> None:
+    """Refuse a CubeProgrammer write when the connected MCU is not the HTFP's."""
+    probe = subprocess.run([exe, "-c", *connect.split()], capture_output=True, text=True, timeout=30)
+    output = re.sub(r"\x1b\[[0-9;]*m", "", probe.stdout + probe.stderr)
+    found = re.search(r"Device ID\s*:\s*(0x[0-9a-fA-F]+)", output)
+    if probe.returncode or found is None or int(found.group(1), 16) != EXPECTED_DEVICE_ID:
+        actual = found.group(1) if found else "unidentified"
+        raise FriendlyError(f"Refusing flash: expected STM32 device 0x{EXPECTED_DEVICE_ID:03x} (HTFP, STM32F103), "
+                            f"got {actual}. Check which board the ST-Link is on.")
 
 
 def flash_stm32prog_cli(
@@ -414,11 +434,13 @@ def flash_stm32prog_cli(
         or os.environ.get("STM32_PROGRAMMER_CLI")
         or which("STM32_Programmer_CLI")
         or which("STM32ProgrammerCLI")
+        or seds_stlink.find_cli()
     )
     if exe is None:
         raise FriendlyError("STM32_Programmer_CLI not found.\n"
                             "Install STM32CubeProgrammer and add it to PATH, "
                             "or pass --stm32prog-cli /path/to/STM32_Programmer_CLI.")
+    verify_stm32_target(exe, connect)
     cmd = [exe, "-c", connect, "-w", str(bin_path), addr, "-v"]
     if reset:
         cmd.append("-rst")
@@ -523,7 +545,7 @@ def make_parser() -> argparse.ArgumentParser:
     f = sub.add_parser("flash", help="Build then flash")
     add_mode_and_common(f)
 
-    f.add_argument("--method", choices=["dfu", "st-flash", "st-util", "stlink-gdbserver", "stm32prog-cli"], default="st-flash",
+    f.add_argument("--method", choices=["dfu", "st-flash", "st-util", "stlink-gdbserver", "stm32prog-cli"], default="stm32prog-cli",
                    help="Flashing method.")
     f.add_argument("--addr", default="0x08000000", help="Flash base address (default: 0x08000000)")
     f.add_argument("--no-reset", action="store_true", help="Do not reset after flash (st-flash/stm32prog-cli).")
@@ -538,6 +560,9 @@ def make_parser() -> argparse.ArgumentParser:
     f.add_argument("--gdbserver-args", default="", help="Extra args for gdbserver (quoted string).")
     f.add_argument("--stm32prog-cli", default=None,
                    help="STM32CubeProgrammer CLI executable path (default: env STM32_PROGRAMMER_CLI or PATH).")
+    f.add_argument("--stlink-serial", default=None, metavar="SN",
+                   help="ST-Link serial to flash with when several are attached (default: the HTFP's MCU, "
+                        "then its running firmware, else ask; env SEDS_STLINK_SERIAL).")
     f.add_argument("--stm32prog-connect", default="port=SWD",
                    help="STM32_Programmer_CLI -c argument value (default: port=SWD).")
     f.add_argument("--stm32prog-args", default="",
@@ -595,11 +620,19 @@ def main() -> None:
 
         method = args.method
         addr = args.addr
+        serial = None
+        if method in ("stm32prog-cli", "st-flash"):
+            # Several ST-Links: this board's MCU, then this firmware, else ask.
+            try:
+                serial = seds_stlink.choose(seds_stlink.find_cli(args.stm32prog_cli), EXPECTED_DEVICE_ID,
+                                            bin_path, int(addr, 0), explicit=args.stlink_serial, say=ui.say)
+            except seds_stlink.StlinkError as exc:
+                raise FriendlyError(str(exc)) from exc
 
         if method == "dfu":
             flash_dfu(ui, bin_path, addr)
         elif method == "st-flash":
-            flash_st_flash(ui, bin_path, addr, reset=(not args.no_reset))
+            flash_st_flash(ui, bin_path, addr, reset=(not args.no_reset), serial=serial)
         elif method == "st-util":
             port = args.port or 4242
             st_args = shlex.split(args.st_util_args) if args.st_util_args else []
@@ -619,7 +652,7 @@ def main() -> None:
                 addr,
                 reset=(not args.no_reset),
                 stm32prog_cli=args.stm32prog_cli,
-                connect=args.stm32prog_connect,
+                connect=args.stm32prog_connect + (f" sn={serial}" if serial and "sn=" not in args.stm32prog_connect else ""),
                 extra_args=sp_args,
             )
         else:
