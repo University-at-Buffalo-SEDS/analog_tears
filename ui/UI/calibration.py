@@ -310,6 +310,34 @@ def evaluate(ch: Optional[dict], raw: float) -> Optional[float]:
     return base
 
 
+# HTFP PT front end (MainSheet): J4 PT_IN -> U2 TLV9101 buffer -> R5 3.9k /
+# R6 6.2k divider -> STM32 PA0, 12-bit, 3.3 V. Volts at the PT connector:
+PT_DIVIDER = (3.9 + 6.2) / 6.2
+PT_V_PER_COUNT = 3.3 / 4095.0 * PT_DIVIDER
+
+
+def pt_volts(counts: float) -> float:
+    """PT output volts (at J4) from the STM32 ADC counts."""
+    return counts * PT_V_PER_COUNT
+
+
+# The station's chamber PT calibration, used for the HTFP PT for now
+# (DAQ-Board daq_chamber_pressure.h: OMEGA PX309-1KG5V, 0..5 V = 0..1000 psig,
+# psi = 200 * V, no offset). It needs no zero: 0 V is 0 psig.
+STATION_PT_PSI_PER_V = 200.0
+STATION_PT_NAME = "station PX309-1KG5V (200 psi/V)"
+
+
+class StationPtEval:
+    """counts -> psig with the station's PT calibration."""
+    valid = True
+    station_default = True
+    name = STATION_PT_NAME
+
+    def __call__(self, counts: float) -> float:
+        return STATION_PT_PSI_PER_V * pt_volts(counts)
+
+
 class ChannelEval:
     """Fast evaluator for the worker (coefficients and tare precomputed)."""
 
@@ -373,7 +401,10 @@ class Calibration:
         self.cfg = cfg
         self.ch1 = ChannelEval(get_channel(cfg, "ch1"))
         self.ch0 = ChannelEval(get_channel(cfg, "ch0"))
-        self.iadc = ChannelEval(get_channel(cfg, "iadc"))
+        # The PT uses the station's calibration for now (StationPtEval); the
+        # file's PT points are kept (iadc_file) but not applied.
+        self.iadc_file = ChannelEval(get_channel(cfg, "iadc"))
+        self.iadc = StationPtEval()
 
     @classmethod
     def load(cls, path: str | Path) -> "Calibration":
@@ -384,7 +415,7 @@ class Calibration:
 
     @property
     def loaded(self) -> bool:
-        return self.cfg is not None and (self.ch1.valid or self.ch0.valid or self.iadc.valid)
+        return self.cfg is not None and (self.ch1.valid or self.ch0.valid or self.iadc_file.valid)
 
 
 def fit_mode_of(ch: Optional[dict]) -> str:

@@ -35,6 +35,9 @@ AD_VREF = 3.3
 AD_GAIN = 128
 IADC_FULL = 4095
 IADC_VREF = 3.3
+# raw_units V for the PT: volts at the transducer connector (the board's
+# R5/R6 divider undone), the same volts the station's PT calibration uses.
+from calibration import PT_V_PER_COUNT  # noqa: E402
 NAME_RE = re.compile(r"^HTFP_LAUNCH_(\d+)\.CSV$", re.IGNORECASE)
 
 
@@ -150,7 +153,7 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
                 raw = _num(r.get("pressure_raw"))
                 if pt_sensor and psi is not None:
                     row(ts, mono, board_us, pt_sensor, psi, None if raw is None else int(raw),
-                        None if raw is None else raw * IADC_VREF / IADC_FULL, source)
+                        None if raw is None else raw * PT_V_PER_COUNT, source)
                 load = _num(r.get("load_kg"))
                 if load is not None:
                     row(ts, mono, board_us, "load_kg", load, None, None, source)

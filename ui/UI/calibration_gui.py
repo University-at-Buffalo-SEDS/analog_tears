@@ -1036,7 +1036,10 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.settle_unit.setText(self.unit.label)
         g = C.capture_guard(self.key)
         self.max_settle_edit.setPlaceholderText(self.unit.entry(g.max_settle) if self.unit.volts else f"{g.max_settle:g}")
-        needs_zero = self.key == "iadc" and sensor_fault.pt_needs_zero(C.ChannelEval(ch))
+        # The PT runs on the station's calibration for now (calibration.StationPtEval),
+        # which needs no zero: no prompt for the file's PT points.
+        needs_zero = (self.key == "iadc" and not getattr(C.Calibration(None).iadc, "station_default", False)
+                      and sensor_fault.pt_needs_zero(C.ChannelEval(ch)))
         self.pt_zero_lbl.setVisible(needs_zero)
         self.pt_zero_btn.setVisible(needs_zero)
         self.pt_zero_btn.setEnabled(not busy)

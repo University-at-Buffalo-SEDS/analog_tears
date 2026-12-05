@@ -20,7 +20,7 @@ import gs_panel
 import plot_overlay as PO
 import theme as T
 import ui_settings
-from calibration import AD_RAIL_V
+from calibration import AD_RAIL_V, PT_V_PER_COUNT
 from theme import Metric, button, card, label, set_prop
 
 IGNITER_AUTH_FILE = Path(__file__).with_name("igniter_auth.json")
@@ -184,7 +184,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pt_needs_zero = False
         self._msgs: dict = {}
         cap = int(history)
-        self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "ch0_raw", "psi", "iadc_raw")}
+        self._series = {k: Series(cap) for k in ("load", "load_raw", "ch0", "ch0_raw", "psi", "pt_v")}
         self._flt = {k: Series(cap) for k in self._series}
 
         root = QtWidgets.QWidget()
@@ -686,7 +686,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append("ch0", x[m0], np.asarray(b["ch0_kg"], dtype=float)[m0])
         self._append("ch0_raw", x[m0], np.asarray(b["volts"], dtype=float)[m0])
         self._append("psi", x, np.asarray(b["psi"], dtype=float))
-        self._append("iadc_raw", x, np.asarray(b["iadc"], dtype=float))
+        # Raw PT in volts at the transducer connector (counts undo the divider).
+        self._append("pt_v", x, np.asarray(b["iadc"], dtype=float) * PT_V_PER_COUNT)
         if "faults" in b:
             self._faults = b["faults"]
         self._dirty = True
@@ -897,7 +898,7 @@ class MainWindow(QtWidgets.QMainWindow):
         False: {"kg50": ("ch0", "kg", ".2f", 1.0), "kg1000": ("load", "kg", ".2f", 1.0),
                 "psi": ("psi", "psi", ".1f", 1.0)},
         True: {"kg50": ("ch0_raw", "mV", ".4f", 1e3), "kg1000": ("load_raw", "mV", ".4f", 1e3),
-               "psi": ("iadc_raw", "raw", ".0f", 1.0)},
+               "psi": ("pt_v", "V", ".3f", 1.0)},
     }
     STALE_S = 2.0
 
@@ -971,7 +972,7 @@ class MainWindow(QtWidgets.QMainWindow):
         cal = self._cal_valid or {}
         pt_off = self.pt_role_combo.currentData() == "off" if hasattr(self, "pt_role_combo") else False
         spec = (("kg50", "ch0_raw", "ch0", "ch0", True), ("kg1000", "load_raw", "load", "ch1", True),
-                ("psi", "iadc_raw", "psi", "iadc", False))
+                ("psi", "pt_v", "psi", "iadc", False))
         for key, raw_key, cal_key, ch, is_ad in spec:
             badge = self.readout_groups[key]["badge"]
             raw, val = self._series[raw_key].last(), self._series[cal_key].last()

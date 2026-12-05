@@ -261,10 +261,10 @@ class EndToEnd(unittest.TestCase):
             cur, hi, lo = (float(g[k].value.text()) for k in ("cur", "max", "min"))
             self.assertLessEqual(lo, cur)
             self.assertLessEqual(cur, hi)
-            # The fixture's PT calibration has 0 psi at 0 counts (never zeroed at ambient).
-            self.assertEqual(g["badge"].text(), "NEEDS ZERO" if g is win.readout_groups["psi"] else "OK")
+            # The PT uses the station's PX309 calibration (no zero needed).
+            self.assertEqual(g["badge"].text(), "OK")
         self.assertLess(abs(float(win.kg50_cur.value.text())), 0.5)   # sim ch0 sits at its tare
-        self.assertGreater(float(win.psi_cur.value.text()), 500)       # not the load cells' numbers
+        self.assertGreater(float(win.psi_cur.value.text()), 300)       # not the load cells' numbers
         # Each load plot scales its own y range around its own data.
         span50 = win.p_kg50.viewRange()[1]
         span1000 = win.p_load.viewRange()[1]
@@ -343,7 +343,7 @@ class EndToEnd(unittest.TestCase):
         self.assertAlmostEqual(float(y1000.mean()), -0.125, delta=0.02)
         self.assertEqual(win.kg50_cur.title.text(), "NOW (MV)")
         self.assertEqual(win.load_cur.title.text(), "NOW (MV)")
-        self.assertEqual(win.psi_cur.title.text(), "NOW (RAW)")
+        self.assertEqual(win.psi_cur.title.text(), "NOW (V)")         # PT volts at the connector
         self.assertAlmostEqual(float(win.kg50_cur.value.text()), 0.31, delta=0.02)
         self.assertAlmostEqual(float(win.load_cur.value.text()), -0.125, delta=0.02)
         win.raw_values_btn.setChecked(False)
@@ -440,17 +440,15 @@ class EndToEnd(unittest.TestCase):
         import calibration as C
         win = self.win
         self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
-        # The fixture's PT reads 0 psi at 0 counts: never zeroed at ambient.
-        self.assertTrue(win._pt_needs_zero)
-        self.assertTrue(win.pt_zero_warn_lbl.isVisible())
-        self.assertIn("PT needs a zero at ambient", win.pt_zero_warn_lbl.text())
+        # The PT runs on the station's PX309 calibration: no "needs a zero"
+        # warning, here or in the calibration window.
+        self.assertFalse(win._pt_needs_zero)
+        self.assertFalse(win.pt_zero_warn_lbl.isVisible())
         win.open_calibration_window()
         cw = win._cal_window
-        self.assertFalse(cw.pt_zero_lbl.isVisible())     # the 1000 kg cell is selected
         cw.sensor_btns["iadc"].click()
         self.app.processEvents()
-        self.assertTrue(cw.pt_zero_lbl.isVisible())
-        self.assertTrue(cw.pt_zero_btn.isVisible())
+        self.assertFalse(cw.pt_zero_lbl.isVisible())
         cw.close()
         cfg = C.load_file(self.cal_path)
         C.reset_channel(cfg, "ch1")

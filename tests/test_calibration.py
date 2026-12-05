@@ -48,7 +48,7 @@ class Migration(unittest.TestCase):
             self.assertAlmostEqual(cal.ch1(raw), old_loader_kg(old, raw), places=6)
             self.assertAlmostEqual(C.evaluate(ch1, raw), old_loader_kg(old, raw), places=6)
         for raw in (0, 178, 356, 4000):
-            self.assertAlmostEqual(cal.iadc(raw), old_loader_iadc(old, raw), places=9)
+            self.assertAlmostEqual(cal.iadc_file(raw), old_loader_iadc(old, raw), places=9)
         # legacy mirrors are still there for older tools
         self.assertEqual(cfg["ch1"]["m"], old["ch1"]["m"])
         self.assertEqual(cfg["ch1_zero_raw"], old["ch1_zero_raw"])
@@ -71,7 +71,7 @@ class Migration(unittest.TestCase):
         for raw in (-1e-4, 0.0, 3e-4, 1e-3):
             self.assertAlmostEqual(C.evaluate(ch1, raw), old_loader_kg(old, raw), places=6)
         self.assertEqual(cfg["extra_channels"]["iadc"]["points"], [{"expected": 100.0, "raw": 180.0}])
-        self.assertAlmostEqual(C.Calibration(cfg).iadc(200), old_loader_iadc(old, 200))
+        self.assertAlmostEqual(C.Calibration(cfg).iadc_file(200), old_loader_iadc(old, 200))
         # free poly2 without zero, and a file that is already version 2 round-trips
         old2 = {"ch1": {"m": 1.0, "b": 0.0}, "ch1_fit": {"type": "poly2", "a": 3.0, "b": 2.0, "c": 1.0}}
         cfg2 = C.migrate(old2)

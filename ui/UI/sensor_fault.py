@@ -44,9 +44,12 @@ MIN_SAMPLES = 10
 # ~1.04 V at the STM32 pin (J4 -> U2 buffer -> PA0), i.e. a 0.5 V PT output
 # is ~380 counts: 760 counts per PT volt (12 bit, 3.3 V reference).
 PT_COUNTS_PER_V = 760.0
-PT_ZERO_COUNTS = 380            # a 0.5-4.5 V PT at 0 psig
-PT_FLOOR_V = 0.45               # 0.5 V less 50 mV for the transducer's zero tolerance
-PT_CEIL_V = 4.6                 # 4.5 V plus 100 mV
+PT_ZERO_COUNTS = 380            # a 0.5-4.5 V PT at 0 psig (only for a non-station PT calibration)
+# The PT is the station's PX309-1KG5V, 0..5 V: 0 V is a valid 0 psig, so
+# there is no floor (an open input floats near 1.7 V and is caught as noise);
+# the ceiling is 5 V full scale plus 200 mV (the ADC tops out near 5.37 V).
+PT_FLOOR_V = 0.0
+PT_CEIL_V = 5.2
 PT_FLOOR_COUNTS = PT_FLOOR_V * PT_COUNTS_PER_V      # 342
 PT_CEIL_COUNTS = PT_CEIL_V * PT_COUNTS_PER_V        # 3496
 # Noise: standard deviation of one block's counts about their own straight
@@ -82,6 +85,8 @@ def pt_needs_zero(iadc_eval) -> bool:
     0.5 V reading far from 0 psi: it needs a zero (tare) at ambient."""
     if iadc_eval is None or not getattr(iadc_eval, "valid", False):
         return False
+    if getattr(iadc_eval, "station_default", False):
+        return False  # the station's PX309 line: 0 V is 0 psig, no zero needed
     at0, at_zero = iadc_eval(0.0), iadc_eval(float(PT_ZERO_COUNTS))
     if not (math.isfinite(at0) and math.isfinite(at_zero)):
         return False
@@ -182,7 +187,7 @@ def block_pt_verdicts(iadc: Sequence[Optional[int]], idle: bool) -> list[tuple[O
     for v in iadc:
         if v is None:
             out.append((None, ""))
-        elif v < PT_FLOOR_COUNTS:
+        elif PT_FLOOR_COUNTS > 0 and v < PT_FLOOR_COUNTS:
             out.append((True, "below_floor"))
         elif v > PT_CEIL_COUNTS:
             out.append((True, "above_ceiling"))

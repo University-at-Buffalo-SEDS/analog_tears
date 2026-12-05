@@ -134,10 +134,12 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(F.block_ad_verdicts(block, [s.volts for s in samples]), [(False, "")])
 
     def test_pt_range(self):
-        v = F.block_pt_verdicts([300, 1600, 3600, None], idle=True)
-        self.assertEqual(v, [(True, "below_floor"), (False, ""), (True, "above_ceiling"), (None, "")])
-        self.assertAlmostEqual(F.PT_FLOOR_COUNTS, 342.0)
-        self.assertAlmostEqual(F.PT_CEIL_COUNTS, 3496.0)
+        # The station's PX309-1KG5V is 0..5 V: 0 V (0 psig) is valid, so no
+        # floor; above 5.2 V is out of range.
+        v = F.block_pt_verdicts([0, 1600, 4000, None], idle=True)
+        self.assertEqual(v, [(False, ""), (False, ""), (True, "above_ceiling"), (None, "")])
+        self.assertEqual(F.PT_FLOOR_COUNTS, 0.0)
+        self.assertAlmostEqual(F.PT_CEIL_COUNTS, 3952.0)
 
     def test_pt_noise_floating_input_vs_connected_and_ramp(self):
         rng = random.Random(3)
@@ -154,13 +156,17 @@ class Verdicts(unittest.TestCase):
 
     def test_pt_needs_zero(self):
         cfg = C.default_calibration()
+        # A file PT calibration (not applied now) for a 0.5-4.5 V PT still gets checked.
         C.set_manual_linear(cfg, "iadc", 0.5618, 0.0)     # the bench file: 0 psi at 0 counts
-        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc_file))
         C.set_manual_linear(cfg, "iadc", 0.5618, -0.5618 * 380)
-        self.assertFalse(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        self.assertFalse(F.pt_needs_zero(C.Calibration(cfg).iadc_file))
         C.set_manual_linear(cfg, "iadc", 0.5618, -50.0)    # 0.5 V reads 163 psi
-        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        self.assertTrue(F.pt_needs_zero(C.Calibration(cfg).iadc_file))
+        # The station's PT calibration (applied for now) needs no zero.
         self.assertFalse(F.pt_needs_zero(C.Calibration(None).iadc))
+        self.assertFalse(F.pt_needs_zero(C.Calibration(cfg).iadc))
+        self.assertAlmostEqual(C.Calibration(None).iadc(1000), 200.0 * 1000 * C.PT_V_PER_COUNT)
 
 
 class Health(unittest.TestCase):
@@ -208,10 +214,13 @@ class Health(unittest.TestCase):
         self.assertEqual([(e.channel, e.kind, e.reason) for e in events], [("pt", "start", "noisy")])
         self.assertFalse(h.faulted("ch1"))
 
-    def test_open_pt_faults_in_any_state(self):
+    def test_pt_out_of_range_faults_in_any_state(self):
+        # 0 V is a valid 0 psig on the 0..5 V PX309; over 5.2 V faults even in a fire.
         h = F.SensorHealth()
         events, _ = self.feed(h, 0.8, iadc=0, state=2)
-        self.assertEqual([(e.channel, e.reason) for e in events], [("pt", "below_floor")])
+        self.assertEqual(events, [])
+        events, _ = self.feed(h, 0.8, iadc=4050, state=2, t0=1_000_000)
+        self.assertEqual([(e.channel, e.reason) for e in events], [("pt", "above_ceiling")])
 
 
 class WorkerFaults(unittest.TestCase):
