@@ -711,7 +711,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_frame_age = age
         m["age"].set(_fmt_age(age), "ok" if age is not None and age < 1 else ("warn" if age is not None and age < 5 else "danger"))
         sync = s["sync"]
-        if sync["synced"]:
+        tc = s.get("time_check")
+        if tc and tc["state"] == "good":
+            med = tc.get("late_ms_median")
+            m["sync"].set("good" + (f" · {med:.0f} ms" if med is not None else ""), "ok")
+            m["sync"].setToolTip(f"Board time agrees with the station: samples stream as network time.\n"
+                                 f"Delay median {med:.0f} ms, max {tc.get('late_ms_max') or 0:.0f} ms (last 50 blocks)."
+                                 if med is not None else "Board time agrees with the station.")
+        elif tc and tc["state"] == "settling":
+            m["sync"].set("settling", "warn")
+            m["sync"].setToolTip("The board's time does not agree with the station's yet (within -250 ms .. +1 s "
+                                 "for 5 blocks): the station gets heartbeats only.")
+        elif sync["synced"]:
             m["sync"].set("synced", "ok")
             m["sync"].setToolTip(f"offset {sync['offset_us']} µs (utc = board_us + offset)")
         else:

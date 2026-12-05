@@ -153,7 +153,8 @@ class EndToEnd(unittest.TestCase):
             # The worker reconnects with the pairing and streams to the station.
             self.assertTrue(self.pump(5, lambda: self.worker.gs_config is not None and len(st.batches) > 0))
             self.assertEqual(self.worker.gs_config.upload_token, TOKEN)
-            self.assertTrue(self.pump(3, lambda: "settled" in sec.status_lbl.text()))
+            self.assertTrue(self.pump(3, lambda: "agrees with the station" in sec.status_lbl.text()
+                                      or "streaming" in sec.status_lbl.text()))
             # Ignore certificate: confirmed, stored, warned.
             self.win._confirm = lambda *a: True
             sec._confirm = self.win._confirm

@@ -307,7 +307,18 @@ class WorkerFaults(unittest.TestCase):
 
             def __init__(self):
                 self.queued = []
-                self.clock = type("Clock", (), {"settled": lambda self, s: True})()
+                self.latest_ms = None
+                gs_ref = self
+
+                class Clock:
+                    valid = True
+
+                    def settled(self, s):
+                        return True
+
+                    def now_ms(self):  # the station's time: ~100 ms after the newest sample, as on the bench
+                        return None if gs_ref.latest_ms is None else gs_ref.latest_ms + 100.0
+                self.clock = Clock()
 
             def queue_samples(self, samples):
                 self.queued += samples
@@ -318,6 +329,8 @@ class WorkerFaults(unittest.TestCase):
             out = orig(block, tmap, host)
             for x in out:
                 x.synced = True
+            if out:
+                gs.latest_ms = max(x.utc_us for x in out) / 1000.0
             return out
         L.block_samples = synced
         try:

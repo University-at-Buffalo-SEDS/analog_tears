@@ -183,9 +183,10 @@ class Client(unittest.TestCase):
         self.c.step()
         self.assertTrue(self.c.clock.valid)
         self.assertAlmostEqual(self.c.clock.offset_ms, 5000, delta=50)
-        # Heartbeats only until the clock has settled (~20 s): the UI says so.
+        # Heartbeats only until the board's time agrees with the station's
+        # (the worker sets time_ok): the UI says so.
         self.assertEqual(self.c.status["label"],
-                         "connected; streaming starts when the station clock is settled (~20 s)")
+                         "connected; streaming starts when the board's time agrees with the station")
         now = self.c.clock.now_ms()
         self.gs.launch_clock = {"kind": "t_minus", "anchor_timestamp_ms": now - 2000, "duration_ms": 10_000}
         self.c.step()

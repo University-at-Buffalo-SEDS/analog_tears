@@ -447,6 +447,9 @@ class GsClient(threading.Thread):
         self._next_live_ms = 0.0         # not before (host ms): retry_after_ms / stream_conflict
         self._last_samples_ms: Optional[float] = None  # host ms of the last 200 with samples
         self.settle_s = SETTLE_S
+        # Set by the worker (time_check.py): the board's time agrees with the
+        # station's, so its samples go out as network time.
+        self.time_ok = False
 
     # -- called from the worker thread ------------------------------------
     def stop(self) -> None:
@@ -524,12 +527,11 @@ class GsClient(threading.Thread):
         self._set_status(False, tls_error_label(e) or f"unreachable ({type(e).__name__})")
 
     def _connected_label(self) -> str:
-        """Before the clock has settled the batches are heartbeats only."""
-        if self.clock.settled(self.settle_s):
+        """Until the board's time agrees with the station's the batches are
+        heartbeats only (no fixed wait: time_check.py)."""
+        if self.time_ok:
             return "connected"
-        since = self.clock.valid_since_host_ms
-        left = self.settle_s if since is None else max(0.0, self.settle_s - (self._host_ms() - since) / 1000.0)
-        return f"connected; streaming starts when the station clock is settled (~{left:.0f} s)"
+        return "connected; streaming starts when the board's time agrees with the station"
 
     def _timed(self, method: str, path: str, token: Optional[str], body: Optional[bytes] = None,
                content_type: Optional[str] = None):

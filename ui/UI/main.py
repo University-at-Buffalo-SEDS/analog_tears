@@ -32,6 +32,7 @@ import gs_pairing
 import ui_settings
 import gs_sd_export
 import sensor_fault
+import time_check
 from thrust_load import ThrustLoad
 from link import LinkDecoder
 from radio import Radio, is_sim_port
@@ -136,6 +137,7 @@ class RadioWorker(QtCore.QThread):
         self._last_silent_reopen = 0.0
         self._silent_reported = False
         self._worker_errors = 0
+        self._time_check = time_check.TimeCheck()
         self._last_worker_error_status = 0.0
         # commands
         self._seq = 0
@@ -489,6 +491,7 @@ class RadioWorker(QtCore.QThread):
                             "sync": {"synced": self.decoder.time.synced, "offset_us": self.decoder.time.offset_us,
                                      "age_ms": self.decoder.time.age_ms},
                             "ack_pending": bool(self._pending),
+                        "time_check": self._time_check.snapshot() if self._gs is not None else None,
                         }
                         prev = (c.bytes, c.blocks, c.conversions, now)
                         self.link_stats.emit(stats)
@@ -596,9 +599,15 @@ class RadioWorker(QtCore.QThread):
         lines_for_log = []
         now = time.monotonic()
         logging = self._logging_enabled and not self._logging_paused
-        # Rows count as GS network time once the GS clock has been good long
-        # enough for the board's 16-sample sync window to follow it.
-        network = self._gs is not None and self._gs.clock.settled(gs_link.SETTLE_S)
+        # Rows count as GS network time while the board's time agrees with the
+        # station's (time_check.py): checked per block, no fixed wait.
+        if self._gs is not None and samples:
+            newest = max((s for s in samples if s.synced), key=lambda s: s.utc_us, default=None)
+            net_now = self._gs.clock.now_ms()
+            late = None if newest is None or net_now is None else net_now - newest.utc_us / 1000.0
+            self._time_check.update(self._gs.clock.valid, newest is not None, late)
+            self._gs.time_ok = self._time_check.ok
+        network = self._gs is not None and self._time_check.ok
         health = self._health
         if block is not None:
             ad_bad, pt_bad, events = health.feed_block(block, samples, state, self._tank_pt)
