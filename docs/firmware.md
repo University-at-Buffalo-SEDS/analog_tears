@@ -37,7 +37,7 @@ so regenerating from CubeMX keeps them:
   is now held for 2 s so the UI sees it.
 - Nothing that blocks runs while the sequence is active: the AD7193 die
   temperature read (every 5 s, a few ms gap), the AD7193 watchdog restart
-  (~0.9 s, at most every 5 s) and CONFIG (FS change) only run when idle.
+  (a few ms, at most every 5 s) and CONFIG (FS change) only run when idle.
 - A full TX ring drops whole blocks (counted, and the next block carries the
   DROPPED flag); commands, ACKs and STATUS are small and go first in practice.
 

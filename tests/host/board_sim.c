@@ -160,6 +160,9 @@ typedef struct {
   uint64_t conv_ns;
   int read_is_exit;
   uint64_t stall_from_ns, stall_to_ns;
+  /* Every result railed with ERR (reference lost, e.g. a loose cable on the
+   * bench): load cells and the temperature sensor alike. */
+  uint64_t rail_from_ns, rail_to_ns;
   unsigned resets;
 } ad_t;
 static ad_t ad;
@@ -196,10 +199,13 @@ static void ad_restart_conversions(void)
 static void ad_reset(void)
 {
   const uint64_t from = ad.stall_from_ns, to = ad.stall_to_ns;
+  const uint64_t rfrom = ad.rail_from_ns, rto = ad.rail_to_ns;
   const unsigned resets = ad.resets;
   memset(&ad, 0, sizeof ad);
   ad.stall_from_ns = from;
   ad.stall_to_ns = to;
+  ad.rail_from_ns = rfrom;
+  ad.rail_to_ns = rto;
   ad.resets = resets;
   ad.mode = 0x080060u;
   ad.config = 0x000117u;
@@ -220,6 +226,12 @@ static void ad_convert(void)
     int n = ch;
     for (int i = 0; i < 8; ++i) { n = (n + 1) % 8; if (n < 2 && channel_enabled(n)) break; }
     ad.next_ch = n;
+  }
+  if (g_ns >= ad.rail_from_ns && g_ns < ad.rail_to_ns) {
+    /* Load cells at positive full scale; the temperature sensor (bipolar,
+     * gain 1) at the bottom: the read that failed on the bench. */
+    ad.data = (ad.config & (1u << 16)) ? 0u : 0xFFFFFFu;
+    ad.status |= 0x40u; /* ERR */
   }
   ad.conv_ns = g_ns;
   ad.have_data = 1;
@@ -343,9 +355,22 @@ HAL_StatusTypeDef HAL_UART_Init(UART_HandleTypeDef *h)
 
 static uint64_t byte_ns(uint32_t baud) { return 10000000000ull / baud; }
 
+/* Delivery timing at the UI: a mark (byte index, time) wherever a byte
+ * arrives more than 20 ms after the one before. */
+static char g_gap_buf[65536];
+static size_t g_gap_len;
+static uint64_t g_last_rx_ns;
+/* Main-loop passes longer than 20 ms (the firmware blocked). */
+static char g_stall_buf[16384];
+static size_t g_stall_len;
+
 static void ui_receive(void *ctx, uint8_t b)
 {
   (void)ctx;
+  if (g_last_rx_ns && g_ns - g_last_rx_ns > 20000000u && g_gap_len + 64 < sizeof g_gap_buf)
+    g_gap_len += (size_t)snprintf(g_gap_buf + g_gap_len, 64, "%s[%zu,%.6f,%.1f]", g_gap_len ? "," : "",
+                                  g_ui_hex_len / 2, (double)g_ns / 1e9, (double)(g_ns - g_last_rx_ns) / 1e6);
+  g_last_rx_ns = g_ns;
   if (g_ui_hex_len + 3 > g_ui_hex_cap) {
     g_ui_hex_cap = g_ui_hex_cap ? g_ui_hex_cap * 2 : 1 << 20;
     g_ui_hex = realloc(g_ui_hex, g_ui_hex_cap);
@@ -491,13 +516,17 @@ int main(void)
 
   /* Main loop with a scenario (times after boot); each pass costs ~20 µs. */
   const double t0 = boot_done_s;
-  const double end_s = t0 + 36.0;
+  const double end_s = t0 + 48.0;
   double next_sync = t0 + 1.0;
   int stage = 0;
   static const unsigned sync_delay_ms[] = {14, 5, 22, 9, 3, 17, 11, 25, 6, 13};
   unsigned k = 0;
   while (now_s() < end_s) {
+    const uint64_t pass_from = g_ns;
     htfp_app_poll();
+    if (g_ns - pass_from > 20000000u && g_stall_len + 48 < sizeof g_stall_buf)
+      g_stall_len += (size_t)snprintf(g_stall_buf + g_stall_len, 48, "%s[%.6f,%.1f]", g_stall_len ? "," : "",
+                                      (double)pass_from / 1e9, (double)(g_ns - pass_from) / 1e6);
     advance_to(g_ns + 20000u);
     const double t = now_s() - t0;
     if (now_s() >= next_sync) {
@@ -523,6 +552,11 @@ int main(void)
     else if (stage == 8 && t >= 29.0) { ui_config(0, 0); stage++; } /* tank PT back on */
     else if (stage == 9 && t >= 31.0) { ui_command(4, 'I', 1); stage++; } /* fire again ... */
     else if (stage == 10 && t >= 33.0) { ui_command(5, 'I', 0); stage++; } /* ... and abort */
+    else if (stage == 11 && t >= 36.0) { /* the bench's loose cable: every result railed for 11 s */
+      ad.rail_from_ns = g_ns;
+      ad.rail_to_ns = g_ns + 11000000000ull;
+      stage++;
+    }
   }
 
   printf("{\"boot_done_s\":%.6f,\"end_s\":%.6f,\"utc_k\":%lld,", boot_done_s, now_s(), (long long)UTC_K);
@@ -535,6 +569,7 @@ int main(void)
   printf("\"adc1_scan_ok\":%d,\"ad_resets\":%u,\"temp_reads\":%u,\"discarded_reads\":%u,\"ad_temp_c\":%.1f,",
          g_adc1_scan_ok, ad.resets, g_temp_reads, g_discarded_reads, AD_TEMP_C);
   printf("\"gpio\":[%s],\"syncs\":[%s],\"conversions\":[%s],", g_gpio_buf, g_sync_buf, g_conv_buf);
+  printf("\"ui_gaps\":[%s],\"poll_stalls\":[%s],", g_gap_buf, g_stall_buf);
   printf("\"ui_stream\":\"%.*s\"}\n", (int)g_ui_hex_len, g_ui_hex ? g_ui_hex : "");
   return 0;
 }

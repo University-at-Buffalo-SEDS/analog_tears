@@ -185,7 +185,7 @@ changes the pilot or igniter by itself.
 | 2 | u8 | optional flags: 1 tank pressure stream off (absent: unchanged) |
 
 Refused while the firing sequence runs. Changing FS restarts the AD7193
-(about 0.9 s without samples); changing only the flags does not.
+(a few ms without samples); changing only the flags does not.
 
 ## Throughput
 

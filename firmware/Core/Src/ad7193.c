@@ -57,7 +57,10 @@ HAL_StatusTypeDef AD7193_Reset(AD7193_HandleTypeDef *hadc7193) {
   AD7193_SPI_End(hadc7193);
 
   if (status == HAL_OK) {
-    HAL_Delay(500); // Wait for reset to complete
+    /* Datasheet: wait 500 us after a reset before addressing the part.
+     * HAL_Delay(1) waits at least 1 ms. (This was 500 ms: with the 100 ms
+     * waits below, every AD7193 restart stopped the stream for ~0.9 s.) */
+    HAL_Delay(1);
   }
 
   return status;
@@ -233,15 +236,14 @@ HAL_StatusTypeDef AD7193_Configure(AD7193_HandleTypeDef *hadc7193, uint32_t conf
   if (status != HAL_OK) {
     return status;
   }
-  HAL_Delay(100);
 
   // Write mode register
   status = AD7193_WriteReg(hadc7193, AD7193_MODE_REG_ADDR, mode);
   if (status != HAL_OK) {
     return status;
   }
-  HAL_Delay(100);
-
+  /* Register writes take effect at once; the first conversion's settling is
+   * the part's own (DOUT/RDY falls when it is ready). */
   return HAL_OK;
 }
 
@@ -264,8 +266,6 @@ HAL_StatusTypeDef AD7193_EnableContinuousRead(AD7193_HandleTypeDef *hadc7193) {
   HAL_StatusTypeDef status = HAL_SPI_Transmit(hadc7193->hspi, &comm_byte, 1, AD7193_SPI_TIMEOUT);
   AD7193_SPI_End(hadc7193);
 
-  HAL_Delay(100);
-
   return status;
 }
 
@@ -275,8 +275,6 @@ HAL_StatusTypeDef AD7193_EnableContinuousRead(AD7193_HandleTypeDef *hadc7193) {
  */
 void AD7193_SetCSlowForTheInterruptToWork(AD7193_HandleTypeDef *hadc7193) {
   HAL_GPIO_WritePin(hadc7193->cs_port, hadc7193->cs_pin, GPIO_PIN_RESET);
-
-  HAL_Delay(100);
 }
 
 HAL_StatusTypeDef AD7193_RawStatusRegisterToStruct(uint8_t *rawData,

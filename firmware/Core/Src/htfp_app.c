@@ -19,7 +19,7 @@ extern SPI_HandleTypeDef hspi1;
 #define STATUS_PERIOD_MS 200u
 #define HELLO_PERIOD_MS 10000u
 #define AD_WATCHDOG_MS 250u
-#define AD_RESTART_BACKOFF_MS 5000u /* a restart blocks ~0.9 s; never back to back */
+#define AD_RESTART_BACKOFF_MS 5000u /* never back to back */
 #define AD_TEMP_TIMEOUT_MS 50u
 /* After a failed temperature read: try again this much later, not every
  * period (a railed reference fails it every time). */
@@ -134,7 +134,7 @@ static uint32_t ad_mode_word(uint32_t md, uint16_t fs)
          AD7193_MODE_SINGLE(1) | AD7193_MODE_REJ60(0) | AD7193_MODE_FS(fs);
 }
 
-/* The proven start-up path of the old firmware (takes about 0.9 s). */
+/* The proven start-up path of the old firmware (a few ms since fw 2.3). */
 static bool ad_start(void)
 {
   HAL_NVIC_DisableIRQ(EXTI15_10_IRQn);

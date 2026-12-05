@@ -190,17 +190,33 @@ class BoardSimulation(unittest.TestCase):
     # ---- sensors and recovery --------------------------------------------
     def test_temperatures_supply_and_battery(self):
         self.assertEqual(self.sim["adc1_scan_ok"], 1)
-        s = self.status[-1]
+        # Before the railed window (t 36 s): it makes the AD7193 temperature unknown.
+        s = [x for x in self.status if x.board_us / 1e6 < self.t0 + 35.0][-1]
         self.assertAlmostEqual(s.mcu_temp_c, 30.0, delta=0.5)
         self.assertAlmostEqual(s.vdda_v, 3.300, delta=0.005)
         self.assertAlmostEqual(s.adc_temp_c, self.sim["ad_temp_c"], delta=0.2)
+        # Railed results: the temperature reads as unknown, never a railed value.
+        self.assertIsNone(self.status[-1].adc_temp_c)
         raw = 1577
         slope = (14.0 - 13.0) / (1577.0 - 1464.0)
         want = ((slope * raw) + (14.0 - slope * 1577.0)) * (14.0 / 13.2) - 0.1
         self.assertAlmostEqual(s.battery_v, want, delta=0.01)
         self.assertGreaterEqual(self.sim["temp_reads"], 4)
         # The die temperature is never read while the sequence runs.
-        self.assertTrue(all(s.adc_temp_c is not None for s in self.status if s.board_us / 1e6 > self.t0 + 2))
+        self.assertTrue(all(s.adc_temp_c is not None for s in self.status
+                            if self.t0 + 2 < s.board_us / 1e6 < self.t0 + 35.0))
+
+    def test_the_main_loop_never_blocks_and_the_stream_never_pauses(self):
+        # AD7193 restarts (the FS change at t 5 s, the recovery after the 0.6 s
+        # stall at t 24 s) take milliseconds: the driver waits the datasheet's
+        # 500 us after a reset, not 500 ms plus 100 ms per register write (a
+        # ~0.9 s pause each). 11 s of railed results (the bench's loose cable,
+        # t 36..47 s) make the temperature read fail every 5 s, which before
+        # fw 2.2 restarted the AD7193 each time.
+        self.assertEqual(self.sim["poll_stalls"], [])
+        late = [(round(t - self.t0, 1), ms) for _, t, ms in self.sim["ui_gaps"]
+                if t - self.t0 > 1.0 and ms > 300 and not 24.0 <= t - self.t0 <= 25.0]
+        self.assertEqual(late, [])
 
     def test_ad7193_stall_is_recovered(self):
         before = [s.ad_restarts for s in self.status if s.board_us / 1e6 < self.t0 + 23.0]
