@@ -88,11 +88,15 @@ def _use_color() -> bool:
 
 
 # Progress lines a tool prints one per update ("120/254 pages written",
-# "Download [====   ]  42%"): on a terminal they overwrite each other.
-_PROGRESS_RE = re.compile(r"^\s*(\d+\s*/\s*\d+\b.*\b(pages?|bytes|written|erased|sectors?)\b.*|.*\b\d{1,3}(\.\d+)?\s*%\s*)$")
+# "-> Flash page at 0x8001000 erased", "Download [==  ]  42%"): on a
+# terminal they overwrite each other on one line.
+_PROGRESS_RE = re.compile(
+    r"^\s*(\d+\s*/\s*\d+\b.*\b(pages?|bytes|written|erased|sectors?)\b.*"
+    r"|->\s*Flash page at 0x[0-9A-Fa-f]+ erased.*"
+    r"|.*\b\d{1,3}(\.\d+)?\s*%\s*)$")
 
 
-def _run_streamed(cmd: list[str], cwd: Optional[Path], env: Optional[dict[str, str]]) -> int:
+def _run_streamed(cmd, cwd=None, env=None) -> int:
     """Run cmd and copy its output to the terminal, rewriting progress lines
     in place (carriage return) instead of one line per update."""
     proc = subprocess.Popen(cmd, cwd=str(cwd) if cwd else None, env=env,
@@ -129,6 +133,18 @@ def _run_streamed(cmd: list[str], cwd: Optional[Path], env: Optional[dict[str, s
         out.write("\n")
         out.flush()
     return proc.wait()
+
+
+# st-flash SWD clock. Its default is 1.8 MHz; ST-Link V2 runs 4 MHz (V3 up to
+# 24 MHz). Lower it with ST_FLASH_FREQ_KHZ=1800 for a long or noisy SWD cable.
+ST_FLASH_FREQ_KHZ = int(os.environ.get("ST_FLASH_FREQ_KHZ", "4000"))
+
+
+def _st_flash_freq(cmd: list) -> list:
+    """cmd with --freq after the st-flash executable (if not already given)."""
+    if cmd and Path(str(cmd[0])).name == "st-flash" and "--freq" not in cmd:
+        return [cmd[0], "--freq", str(ST_FLASH_FREQ_KHZ), *cmd[1:]]
+    return list(cmd)
 
 
 # ---------------------------
@@ -377,7 +393,7 @@ def flash_st_flash(ui: UI, bin_path: Path, addr: str, reset: bool) -> None:
         raise FriendlyError("st-flash not found.\n"
                             "Install STLink tools (stlink). On Ubuntu: apt-get install stlink-tools. "
                             "On macOS: brew install stlink.")
-    cmd = ["st-flash"]
+    cmd = ["st-flash", "--freq", str(ST_FLASH_FREQ_KHZ)]
     if reset:
         cmd.append("--reset")
     cmd += ["write", str(bin_path), addr]
