@@ -6,6 +6,7 @@ port opens.
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Optional
 
@@ -25,6 +26,7 @@ class Radio:
         self.ser = None
         self.sim = None
         self.last_error = ""
+        self._port_ident: Optional[tuple] = None  # (st_ino, st_rdev) of the opened port
         self._sim_rate_hz = sim_rate_hz
         self._sim_loss = sim_loss
 
@@ -39,6 +41,7 @@ class Radio:
         try:
             import serial
             self.ser = serial.Serial(self.port, self.baudrate, timeout=0.02, write_timeout=0.5)
+            self._port_ident = self._ident()
             try:
                 self.ser.reset_input_buffer()
             except Exception:
@@ -54,6 +57,22 @@ class Radio:
         if self.simulate:
             return self.sim is not None
         return self.ser is not None and bool(getattr(self.ser, "is_open", False))
+
+    def _ident(self) -> Optional[tuple]:
+        try:
+            st = os.stat(self.port)
+            return (st.st_ino, st.st_rdev)
+        except OSError:
+            return None
+
+    def port_replaced(self) -> bool:
+        """The opened serial port is gone, or its device node now belongs to
+        another device (a USB radio pulled and plugged back in: macOS keeps
+        the old handle open and it just reads nothing)."""
+        if self.simulate or self.ser is None:
+            return False
+        now = self._ident()
+        return now is None or (self._port_ident is not None and now != self._port_ident)
 
     def close(self) -> None:
         if self.ser is not None:

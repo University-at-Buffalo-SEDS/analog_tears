@@ -74,6 +74,13 @@ class RadioWorker(QtCore.QThread):
     ACK_GUARD_SECONDS = 0.5
     ACK_WAIT_TIMEOUT_SECONDS = 2.0
     TIME_SYNC_PERIOD_S = 1.0
+    # No frame from the board for this long: check the port (pulled / replugged
+    # USB radio), and say so in the status line.
+    SILENT_CHECK_S = 3.0
+    # Silent this long with the same port: reopen it anyway (a wedged
+    # adapter), at most every SILENT_REOPEN_EVERY_S.
+    SILENT_REOPEN_S = 15.0
+    SILENT_REOPEN_EVERY_S = 30.0
     SAMPLE_EMIT_PERIOD_S = 0.01  # each block reaches the plots as it arrives
     STATS_EMIT_PERIOD_S = 0.25
     RECENT_SECONDS = 10.0
@@ -124,6 +131,10 @@ class RadioWorker(QtCore.QThread):
         self._ch1_bad = False      # the newest ch1 conversion was railed / in error
         self._last_sample_ms: Optional[float] = None
         self._firmware = ""
+        self._connected_at = time.monotonic()
+        self._last_silence_check = 0.0
+        self._last_silent_reopen = 0.0
+        self._silent_reported = False
         # commands
         self._seq = 0
         self._pending: dict[int, tuple[str, bool, float]] = {}
@@ -405,6 +416,7 @@ class RadioWorker(QtCore.QThread):
                         self._log_event("warning", "link_status", "Disconnected")
                     if self._connect():
                         connected = True
+                        self._connected_at = time.monotonic()
                         self.link_state.emit(True)
                         msg = "Simulated board" if self.radio.simulate else f"Connected {self._com_port}"
                         self.status.emit(msg)
@@ -421,6 +433,8 @@ class RadioWorker(QtCore.QThread):
 
                 self._handle_inbox()
                 now = time.monotonic()
+                if self._link_silence_check(now):
+                    continue
                 try:
                     if now - last_sync >= self.TIME_SYNC_PERIOD_S:
                         # One-way sync on the GS network clock when connected.
@@ -494,6 +508,33 @@ class RadioWorker(QtCore.QThread):
             self.link_state.emit(False)
             self._log_event("info", "worker_shutdown", "Radio worker shutting down")
             self._close_event_log()
+
+    def _link_silence_check(self, now: float) -> bool:
+        """True when the port was closed for the reconnect loop to reopen."""
+        if self.radio.simulate:
+            return False
+        last = self.decoder.counters.last_frame_mono
+        since = now - max(last if last is not None else 0.0, self._connected_at)
+        if since < self.SILENT_CHECK_S:
+            if self._silent_reported:
+                self._silent_reported = False
+                self.status.emit(f"Data from the HTFP again ({self._com_port})")
+            return False
+        if now - self._last_silence_check < 1.0:
+            return False
+        self._last_silence_check = now
+        replaced = self.radio.port_replaced()
+        stale = since >= self.SILENT_REOPEN_S and now - self._last_silent_reopen >= self.SILENT_REOPEN_EVERY_S
+        if replaced or stale:
+            self._last_silent_reopen = now
+            why = "the radio's port went away or was replaced" if replaced else f"no data for {since:.0f} s"
+            self.status.emit(f"Reopening {self._com_port}: {why}")
+            self._log_event("warning", "link_status", f"reopen: {why}")
+            self.radio.close()
+            return True
+        self._silent_reported = True
+        self.status.emit(f"No data from the HTFP for {since:.0f} s (radio link or board power?)")
+        return False
 
     def _handle_inbox_offline(self) -> None:
         """While the port is down, still serve recording/calibration requests."""
