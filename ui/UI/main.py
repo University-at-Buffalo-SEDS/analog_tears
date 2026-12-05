@@ -135,6 +135,8 @@ class RadioWorker(QtCore.QThread):
         self._last_silence_check = 0.0
         self._last_silent_reopen = 0.0
         self._silent_reported = False
+        self._worker_errors = 0
+        self._last_worker_error_status = 0.0
         # commands
         self._seq = 0
         self._pending: dict[int, tuple[str, bool, float]] = {}
@@ -431,66 +433,76 @@ class RadioWorker(QtCore.QThread):
                         self._stop.wait(0.5)
                         continue
 
-                self._handle_inbox()
-                now = time.monotonic()
-                if self._link_silence_check(now):
-                    continue
                 try:
-                    if now - last_sync >= self.TIME_SYNC_PERIOD_S:
-                        # One-way sync on the GS network clock when connected.
-                        self.radio.write(P.encode_time_sync(self._now_us()))
-                        last_sync = now
-                    data = self.radio.read()
+                    self._handle_inbox()
+                    now = time.monotonic()
+                    if self._link_silence_check(now):
+                        continue
+                    try:
+                        if now - last_sync >= self.TIME_SYNC_PERIOD_S:
+                            # One-way sync on the GS network clock when connected.
+                            self.radio.write(P.encode_time_sync(self._now_us()))
+                            last_sync = now
+                        data = self.radio.read()
+                    except ConnectionError as e:
+                        self.status.emit(f"Serial error: {e}")
+                        continue
+                    if data:
+                        host_utc_us = self._now_us()
+                        for ev in self.decoder.feed(data, host_utc_us, time.monotonic()):
+                            if ev.kind == "block":
+                                self._handle_samples(ev.samples, batch, ev.value)
+                            elif ev.kind == "status":
+                                st = ev.value
+                                self._local_t0(st)
+                                self._state, self._outputs = st.state, st.outputs
+                                self.launch.on_state(st.state)
+                                self._reconcile_tank_pt(st)
+                                self.board_status.emit(st)
+                            elif ev.kind == "ack":
+                                self._handle_ack(ev.value)
+                            elif ev.kind == "hello":
+                                h = ev.value
+                                self._firmware = f"htfp-{h.fw_major}.{h.fw_minor}"
+                                self._health.per_channel_errors = (h.fw_major, h.fw_minor) >= (2, 1)
+                                self.hello.emit(h)
+                                self._log_event("info", "hello", f"fw {ev.value.fw_major}.{ev.value.fw_minor}",
+                                                extra={"radio_result": ev.value.radio_result, "baud": ev.value.baud,
+                                                       "profile": ev.value.profile})
+                    now = time.monotonic()
+                    self._expire_acks(now)
+                    self.launch.tick()
+                    if now - last_emit >= self.SAMPLE_EMIT_PERIOD_S:
+                        if batch["t"]:
+                            self.samples.emit(batch)
+                            batch = _new_batch()
+                        last_emit = now
+                    if now - last_stats >= self.STATS_EMIT_PERIOD_S:
+                        c = self.decoder.counters
+                        dt = now - prev[3]
+                        stats = {
+                            "bytes_per_s": (c.bytes - prev[0]) / dt, "blocks_per_s": (c.blocks - prev[1]) / dt,
+                            "conv_per_s": (c.conversions - prev[2]) / dt, "loss_pct": c.loss_pct,
+                            "blocks_lost": c.blocks_lost, "dropped_flags": c.dropped_flags, "blocks": c.blocks,
+                            "rejected": self.decoder.rejected, "decode_errors": c.decode_errors,
+                            "frame_age_s": None if c.last_frame_mono is None else now - c.last_frame_mono,
+                            "sync": {"synced": self.decoder.time.synced, "offset_us": self.decoder.time.offset_us,
+                                     "age_ms": self.decoder.time.age_ms},
+                            "ack_pending": bool(self._pending),
+                        }
+                        prev = (c.bytes, c.blocks, c.conversions, now)
+                        self.link_stats.emit(stats)
+                        self.recording.emit(self._recording_snapshot())
+                        last_stats = now
                 except ConnectionError as e:
+                    # A write outside the read path (a command, a config) found the port
+                    # gone: close it so the loop above reconnects.
                     self.status.emit(f"Serial error: {e}")
-                    continue
-                if data:
-                    host_utc_us = self._now_us()
-                    for ev in self.decoder.feed(data, host_utc_us, time.monotonic()):
-                        if ev.kind == "block":
-                            self._handle_samples(ev.samples, batch, ev.value)
-                        elif ev.kind == "status":
-                            st = ev.value
-                            self._local_t0(st)
-                            self._state, self._outputs = st.state, st.outputs
-                            self.launch.on_state(st.state)
-                            self._reconcile_tank_pt(st)
-                            self.board_status.emit(st)
-                        elif ev.kind == "ack":
-                            self._handle_ack(ev.value)
-                        elif ev.kind == "hello":
-                            h = ev.value
-                            self._firmware = f"htfp-{h.fw_major}.{h.fw_minor}"
-                            self._health.per_channel_errors = (h.fw_major, h.fw_minor) >= (2, 1)
-                            self.hello.emit(h)
-                            self._log_event("info", "hello", f"fw {ev.value.fw_major}.{ev.value.fw_minor}",
-                                            extra={"radio_result": ev.value.radio_result, "baud": ev.value.baud,
-                                                   "profile": ev.value.profile})
-                now = time.monotonic()
-                self._expire_acks(now)
-                self.launch.tick()
-                if now - last_emit >= self.SAMPLE_EMIT_PERIOD_S:
-                    if batch["t"]:
-                        self.samples.emit(batch)
-                        batch = _new_batch()
-                    last_emit = now
-                if now - last_stats >= self.STATS_EMIT_PERIOD_S:
-                    c = self.decoder.counters
-                    dt = now - prev[3]
-                    stats = {
-                        "bytes_per_s": (c.bytes - prev[0]) / dt, "blocks_per_s": (c.blocks - prev[1]) / dt,
-                        "conv_per_s": (c.conversions - prev[2]) / dt, "loss_pct": c.loss_pct,
-                        "blocks_lost": c.blocks_lost, "dropped_flags": c.dropped_flags, "blocks": c.blocks,
-                        "rejected": self.decoder.rejected, "decode_errors": c.decode_errors,
-                        "frame_age_s": None if c.last_frame_mono is None else now - c.last_frame_mono,
-                        "sync": {"synced": self.decoder.time.synced, "offset_us": self.decoder.time.offset_us,
-                                 "age_ms": self.decoder.time.age_ms},
-                        "ack_pending": bool(self._pending),
-                    }
-                    prev = (c.bytes, c.blocks, c.conversions, now)
-                    self.link_stats.emit(stats)
-                    self.recording.emit(self._recording_snapshot())
-                    last_stats = now
+                    self.radio.close()
+                except Exception as e:  # never let one bad cycle stop the stream
+                    self._worker_error(e)
+                    self._stop.wait(0.05)
+
         finally:
             if self._gs is not None:
                 self._gs.stop()
@@ -508,6 +520,27 @@ class RadioWorker(QtCore.QThread):
             self.link_state.emit(False)
             self._log_event("info", "worker_shutdown", "Radio worker shutting down")
             self._close_event_log()
+
+    def _worker_error(self, e: BaseException) -> None:
+        """An unexpected error in one loop cycle: logged with its traceback
+        (worker_errors.log in the data folder, the event log, the status line)
+        and the loop carries on. Before, it ended the worker thread: the window
+        kept running with no data until the UI was restarted."""
+        import traceback
+        tb = traceback.format_exc()
+        self._worker_errors += 1
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            with open(self._data_dir / "worker_errors.log", "a", encoding="utf-8") as f:
+                f.write(f"--- {datetime.now().isoformat(timespec='seconds')} ---\n{tb}\n")
+        except Exception:
+            pass
+        self._log_event("error", "worker_error", f"{type(e).__name__}: {e}", extra={"traceback": tb[-2000:]})
+        now = time.monotonic()
+        if now - self._last_worker_error_status >= 2.0:
+            self._last_worker_error_status = now
+            self.status.emit(f"Recovered from an internal error ({type(e).__name__}: {e}); "
+                             f"see {self._data_dir / 'worker_errors.log'}")
 
     def _link_silence_check(self, now: float) -> bool:
         """True when the port was closed for the reconnect loop to reopen."""

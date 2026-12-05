@@ -87,5 +87,68 @@ class SilenceCheck(unittest.TestCase):
         self.assertTrue(any("went away or was replaced" in m for m in self.msgs))
 
 
+class WorkerSurvivesErrors(unittest.TestCase):
+    """One bad loop cycle never stops the stream (before, the thread ended
+    and the UI showed no data until it was restarted)."""
+
+    def run_worker(self, patch, seconds=4.0):
+        from PyQt6 import QtCore
+        app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        cal = Path(__file__).resolve().parent / "fixtures" / "loadcell_calibration.json"
+        M.save_setting = lambda *a, **k: None
+        w = M.RadioWorker(com_port="SIM", calibration_path=cal, data_dir=Path(d.name) / "Data", sim_rate_hz=600)
+        got = {"samples": 0, "after": 0, "patched": False}
+        w.samples.connect(lambda b: got.__setitem__("samples", got["samples"] + len(b["t"])))
+        w.start()
+        end = time.time() + seconds
+        while time.time() < end:
+            app.processEvents()
+            time.sleep(0.01)
+            if not got["patched"] and got["samples"] > 0:
+                patch(w)
+                got["patched"] = True
+                got["before"] = got["samples"]
+        got["after"] = got["samples"] - got.get("before", 0)
+        alive = w.isRunning()
+        w.stop()
+        w.wait(5000)
+        return w, got, alive, Path(d.name) / "Data"
+
+    def test_an_exception_in_sample_handling_is_logged_and_the_stream_goes_on(self):
+        def patch(w):
+            orig = w._handle_samples
+            state = {"raised": False}
+
+            def once(*a, **k):
+                if not state["raised"]:
+                    state["raised"] = True
+                    raise ValueError("bench-style surprise")
+                return orig(*a, **k)
+            w._handle_samples = once
+        w, got, alive, data = self.run_worker(patch)
+        self.assertTrue(alive)
+        self.assertEqual(w._worker_errors, 1)
+        self.assertGreater(got["after"], 500)
+        self.assertIn("bench-style surprise", (data / "worker_errors.log").read_text())
+
+    def test_a_failed_command_write_reconnects_instead_of_ending_the_worker(self):
+        def patch(w):
+            orig = w.radio.write
+            state = {"raised": False}
+
+            def once(data):
+                if not state["raised"]:
+                    state["raised"] = True
+                    raise ConnectionError("port gone")
+                return orig(data)
+            w.radio.write = once
+            w._reconcile_tank_pt = lambda st: w.radio.write(b"x")
+        w, got, alive, _ = self.run_worker(patch)
+        self.assertTrue(alive)
+        self.assertGreater(got["after"], 300)
+
+
 if __name__ == "__main__":
     unittest.main()
