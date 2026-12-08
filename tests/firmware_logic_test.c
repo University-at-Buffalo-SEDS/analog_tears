@@ -80,21 +80,39 @@ static void test_timesync(void)
 }
 
 /* ---- the shared fake SiK modem behind rfd_io_t ---- */
-typedef struct { fake_sik_t m; uint32_t host_baud; uint64_t now_ns; } fake_t;
+/* air_period_ns: the far radio sends a 15-byte frame (a TIME_SYNC) this
+ * often, forever, whatever mode the modem is in (0: never). */
+typedef struct { fake_sik_t m; uint32_t host_baud; uint64_t now_ns; uint64_t air_period_ns, next_air_ns; } fake_t;
 static void fake_write(void *ctx, const uint8_t *d, size_t n)
 {
   fake_t *f = ctx;
   for (size_t i = 0; i < n; ++i) fake_sik_from_host(&f->m, f->host_baud, d[i], f->now_ns += 100000u);
 }
-static int fake_read(void *ctx, uint32_t t) { fake_t *f = ctx; (void)t; return fake_sik_pending(&f->m) ? fake_sik_pop(&f->m) : -1; }
+static int fake_read(void *ctx, uint32_t t)
+{
+  fake_t *f = ctx;
+  const uint64_t until = f->now_ns + (uint64_t)t * 1000000u;
+  if (!fake_sik_pending(&f->m) && f->air_period_ns && f->next_air_ns <= until) {
+    static const uint8_t frame[15] = {0xA5, 0x5A, 0x82, 0x08, 0x00, 0x96, 0x14, 0x62, 0x06, 0x00, 0x0A, 0xE3, 0x2B, 0x2B, 0x2B};
+    if (f->next_air_ns > f->now_ns) f->now_ns = f->next_air_ns;
+    f->next_air_ns += f->air_period_ns;
+    for (size_t i = 0; i < sizeof frame; ++i) f->m.rx[f->m.rx_tail++ % sizeof f->m.rx] = (char)frame[i];
+  }
+  if (fake_sik_pending(&f->m)) { f->now_ns += 87000u; return fake_sik_pop(&f->m); } /* a byte at 115200 */
+  f->now_ns = until;
+  return -1;
+}
 static void fake_baud(void *ctx, uint32_t b) { ((fake_t *)ctx)->host_baud = b; }
 static void fake_delay(void *ctx, uint32_t ms) { ((fake_t *)ctx)->now_ns += (uint64_t)ms * 1000000u; }
 static void fake_flush(void *ctx) { fake_t *f = ctx; f->m.rx_head = f->m.rx_tail; }
+static uint32_t fake_now_ms(void *ctx) { return (uint32_t)(((fake_t *)ctx)->now_ns / 1000000u); }
 static void fake_init(fake_t *f, uint32_t baud, int serial_code, int air, int netid)
 {
   fake_sik_init(&f->m, baud, serial_code, air, netid);
   f->host_baud = 0;
   f->now_ns = 0;
+  f->air_period_ns = 0;
+  f->next_air_ns = 0;
 }
 #define fp(f, set, name) fake_sik_param(&(f)->m, (f)->m.set, name)
 
@@ -107,7 +125,7 @@ static const rfd_profile_t profile = {115200, probes, 3, targets, 10, 1100, 1000
 static void test_sik(void)
 {
   fake_t f;
-  rfd_io_t io = {&f, fake_write, fake_read, fake_baud, fake_delay, fake_flush};
+  rfd_io_t io = {&f, fake_write, fake_read, fake_baud, fake_delay, fake_flush, fake_now_ms};
   uint32_t found = 0;
 
   /* Factory modem at 57600: found on the second probe, fixed, moved to 115200. */
@@ -147,6 +165,29 @@ static void test_sik(void)
   /* Nothing answers. */
   fake_init(&f, 9600, 9, 250, 47);
   CHECK(rfd_sik_check(&io, &profile, &found) == RFD_NO_MODEM && found == 0 && f.host_baud == 115200);
+
+  /* The UI already running: the other radio sends a frame every 0.9 s, never
+   * 1 s of quiet. A modem that answers is still checked and fixed ... */
+  fake_init(&f, 115200, 115, 64, 47);
+  f.air_period_ns = 900000000u;
+  CHECK(rfd_sik_check(&io, &profile, &found) == RFD_FIXED && found == 115200);
+  CHECK(fp(&f, saved, "AIR_SPEED")->value == 250 && !f.m.cmd_mode);
+
+  /* ... and one that does not answer no longer holds boot forever (fw 2.3
+   * hung here): the same give-up time as a silent line. */
+  fake_init(&f, 9600, 9, 250, 47);
+  CHECK(rfd_sik_check(&io, &profile, &found) == RFD_NO_MODEM);
+  const uint64_t silent_ns = f.now_ns;
+  fake_init(&f, 9600, 9, 250, 47);
+  f.air_period_ns = 900000000u;
+  CHECK(rfd_sik_check(&io, &profile, &found) == RFD_NO_MODEM && found == 0 && f.host_baud == 115200);
+  CHECK(f.now_ns <= silent_ns + 1000000000u);
+
+  /* Air data with no pause at all (a byte every 87 us) cannot hold it either. */
+  fake_init(&f, 9600, 9, 250, 47);
+  f.air_period_ns = 1300000u;
+  CHECK(rfd_sik_check(&io, &profile, &found) == RFD_NO_MODEM);
+  CHECK(f.now_ns <= silent_ns + 1000000000u);
 }
 
 int main(void)

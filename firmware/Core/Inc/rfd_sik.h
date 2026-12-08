@@ -27,6 +27,10 @@ typedef struct {
   void (*set_baud)(void *ctx, uint32_t baud);
   void (*delay_ms)(void *ctx, uint32_t ms);
   void (*flush_rx)(void *ctx);
+  /* Milliseconds, any origin (wraps). Every wait in the check ends by a hard
+   * deadline on this clock, not only after quiet: the other radio sending
+   * steadily (the UI's TIME_SYNC once a second) must not hold up boot. */
+  uint32_t (*now_ms)(void *ctx);
 } rfd_io_t;
 
 typedef struct {

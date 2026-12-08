@@ -8,6 +8,7 @@
  *   - USART1 RX interrupts and DMA1 channel 4 TX, paced at the baud rate;
  *   - an RFD900 SiK modem (fake_sik.h) that starts at 57600 with factory
  *     settings, and the UI on the far side of the radio link.
+ * Run with "deaf", the radio passes data but never answers +++.
  * A scenario drives commands, time sync, CONFIG, garbage and an AD7193 stall.
  * Output (stdout, JSON) is checked by tests/test_board_sim.py with the UI's
  * own decoder. */
@@ -417,11 +418,25 @@ static void run_isrs(void)
   g_in_isr = 0;
 }
 
+/* While the board boots, the UI is already running: a TIME_SYNC every 1 s
+ * (never 1 s of quiet for the radio check, as on the bench). */
+static int g_boot_syncs;
+/* "deaf" run: a radio already at 115200 in data mode that never answers +++
+ * (as on the bench, 2026-12-07): everything the board sends goes to the UI. */
+static int g_deaf_modem;
+static uint64_t g_boot_sync_ns;
+static void boot_time_sync(void);
+
 static void advance_to(uint64_t target)
 {
   for (;;) {
     tx_dma_step();
+    if (g_boot_syncs && g_ns >= g_boot_sync_ns) {
+      g_boot_sync_ns += 1000000000u;
+      boot_time_sync();
+    }
     uint64_t next = target;
+    if (g_boot_syncs && g_boot_sync_ns < next) next = g_boot_sync_ns;
     if (ad.running && ad.next_conv_ns < next) next = ad.next_conv_ns;
     if (g_tx_active && g_tx_next_ns < next) next = g_tx_next_ns;
     if (g_rxq_head != g_rxq_tail && g_rxq[g_rxq_head % 65536].at < next) next = g_rxq[g_rxq_head % 65536].at;
@@ -434,7 +449,11 @@ static void advance_to(uint64_t target)
     }
     if (g_tx_active && g_tx_next_ns <= g_ns) {
       const uint8_t *src = (const uint8_t *)host_dma1_ch4.CMAR;
-      fake_sik_from_host(&g_modem, g_board_baud, *src, g_ns);
+      if (g_deaf_modem) {
+        if (g_board_baud == g_modem.modem_baud) ui_receive(NULL, *src); /* straight over the air */
+      } else {
+        fake_sik_from_host(&g_modem, g_board_baud, *src, g_ns);
+      }
       host_dma1_ch4.CMAR++;
       if (--host_dma1_ch4.CNDTR == 0u) {
         g_tx_active = 0;
@@ -468,6 +487,7 @@ static void advance_to(uint64_t target)
 /* ---------------------------------------------------------------- scenario */
 #define UTC_K 1764000000000000LL /* the UI clock: utc_us = sim_us + UTC_K */
 static char g_sync_buf[1 << 14];
+static unsigned g_boot_sync_frames;
 static size_t g_sync_len;
 
 static void ui_send_frame(uint8_t type, const uint8_t *p, size_t n, uint64_t air_delay_ns)
@@ -489,6 +509,14 @@ static void ui_time_sync(uint64_t air_delay_ns)
                                  (unsigned long long)((g_rxq_last_ns - sent_ns) / 1000u));
 }
 
+static void boot_time_sync(void)
+{
+  uint8_t p[8];
+  htfp_put64(p, (uint64_t)((int64_t)(g_ns / 1000u) + UTC_K));
+  ui_send_frame(HTFP_T_TIME_SYNC, p, 8, 5000000u);
+  g_boot_sync_frames++;
+}
+
 static void ui_command(uint8_t seq, char cmd, int on)
 {
   const uint8_t p[3] = {seq, (uint8_t)cmd, (uint8_t)(on ? 1 : 2)};
@@ -503,15 +531,20 @@ static void ui_config(uint16_t fs, int pressure_flag) /* flag -1: not sent */
   ui_send_frame(HTFP_T_CONFIG, p, pressure_flag < 0 ? 2u : 3u, 8000000u);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
   srand(7);
-  fake_sik_init(&g_modem, 57600u, 57, 64, 25); /* factory SiK modem */
+  g_deaf_modem = argc > 1 && strcmp(argv[1], "deaf") == 0;
+  if (g_deaf_modem) fake_sik_init(&g_modem, 115200u, 115, 224, 47);
+  else fake_sik_init(&g_modem, 57600u, 57, 64, 25); /* factory SiK modem */
   g_modem.data_out = ui_receive;
   ad_reset();
   ad.resets = 0;
 
+  g_boot_syncs = 1;
+  g_boot_sync_ns = 300000000u;
   htfp_app_init();
+  g_boot_syncs = 0;
   const double boot_done_s = now_s();
 
   /* Main loop with a scenario (times after boot); each pass costs ~20 µs. */
@@ -559,7 +592,8 @@ int main(void)
     }
   }
 
-  printf("{\"boot_done_s\":%.6f,\"end_s\":%.6f,\"utc_k\":%lld,", boot_done_s, now_s(), (long long)UTC_K);
+  printf("{\"boot_done_s\":%.6f,\"end_s\":%.6f,\"utc_k\":%lld,\"boot_syncs\":%u,", boot_done_s, now_s(),
+         (long long)UTC_K, g_boot_sync_frames);
   printf("\"modem\":{\"baud\":%u,\"saves\":%d,\"resets\":%d,\"air\":%d,\"netid\":%d,\"ecc\":%d,\"txpower\":%d},",
          g_modem.modem_baud, g_modem.saves, g_modem.resets,
          fake_sik_param(&g_modem, g_modem.saved, "AIR_SPEED")->value,

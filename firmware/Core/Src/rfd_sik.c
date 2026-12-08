@@ -8,6 +8,8 @@
 #define RFD_LINE_LEN 64u
 /* After the first reply line, a listing has ended after this much quiet. */
 #define RFD_QUIET_MS 150u
+/* A whole listing (ATI, ATI5) ends by reply_ms plus this, whatever arrives. */
+#define RFD_LISTING_MS 1000u
 
 typedef struct {
   char name[RFD_NAME_LEN];
@@ -23,12 +25,21 @@ static void put_str(const rfd_io_t *io, const char *s)
   io->write(io->ctx, (const uint8_t *)s, strlen(s));
 }
 
-/* One line without CR/LF; -1 if nothing completes within timeout_ms of quiet. */
-static int read_line(const rfd_io_t *io, char *buf, size_t cap, uint32_t timeout_ms)
+/* Time left until deadline (0 once it has passed). */
+static uint32_t left_ms(const rfd_io_t *io, uint32_t deadline)
+{
+  const int32_t left = (int32_t)(deadline - io->now_ms(io->ctx));
+  return left > 0 ? (uint32_t)left : 0u;
+}
+
+/* One line without CR/LF; -1 if nothing completes within quiet_ms of quiet
+ * or by the deadline (a part line read by then is returned). */
+static int read_line(const rfd_io_t *io, char *buf, size_t cap, uint32_t quiet_ms, uint32_t deadline)
 {
   size_t n = 0;
   for (;;) {
-    int c = io->read(io->ctx, timeout_ms);
+    const uint32_t left = left_ms(io, deadline);
+    int c = left ? io->read(io->ctx, quiet_ms < left ? quiet_ms : left) : -1;
     if (c < 0) {
       if (n == 0) return -1;
       break;
@@ -44,14 +55,16 @@ static int read_line(const rfd_io_t *io, char *buf, size_t cap, uint32_t timeout
   return (int)n;
 }
 
-/* Wait for a line ending in "OK" (skipping the command echo). Data the
- * other radio sends over the air can land in front of the reply on the same
- * line, so only the end of the line counts. */
+/* Wait up to timeout_ms for a line ending in "OK" (skipping the command
+ * echo). Data the other radio sends over the air can land in front of the
+ * reply on the same line, so only the end of the line counts; air data that
+ * never pauses cannot keep the wait going past timeout_ms. */
 static bool expect_ok(const rfd_io_t *io, uint32_t timeout_ms)
 {
   char line[RFD_LINE_LEN];
+  const uint32_t deadline = io->now_ms(io->ctx) + timeout_ms;
   int n;
-  while ((n = read_line(io, line, sizeof line, timeout_ms)) >= 0)
+  while ((n = read_line(io, line, sizeof line, timeout_ms, deadline)) >= 0)
     if (n >= 2 && strcmp(line + n - 2, "OK") == 0) return true;
   return false;
 }
@@ -115,8 +128,9 @@ static void read_params(const rfd_io_t *io, const rfd_profile_t *p)
   g_param_count = 0;
   io->flush_rx(io->ctx);
   put_str(io, "ATI5\r");
+  const uint32_t deadline = io->now_ms(io->ctx) + p->reply_ms + RFD_LISTING_MS;
   uint32_t wait = p->reply_ms;
-  while (read_line(io, line, sizeof line, wait) >= 0) {
+  while (read_line(io, line, sizeof line, wait, deadline) >= 0) {
     parse_param(line);
     wait = RFD_QUIET_MS;
   }
@@ -135,8 +149,9 @@ static bool banner_is_sik(const rfd_io_t *io, const rfd_profile_t *p)
   bool sik = false;
   io->flush_rx(io->ctx);
   put_str(io, "ATI\r");
+  const uint32_t deadline = io->now_ms(io->ctx) + p->reply_ms + RFD_LISTING_MS;
   uint32_t wait = p->reply_ms;
-  while (read_line(io, line, sizeof line, wait) >= 0) {
+  while (read_line(io, line, sizeof line, wait, deadline) >= 0) {
     if (strstr(line, "SiK")) sik = true;
     wait = RFD_QUIET_MS;
   }

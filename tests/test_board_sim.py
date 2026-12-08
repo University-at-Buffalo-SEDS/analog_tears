@@ -23,7 +23,7 @@ SOURCES = ["htfp_app.c", "htfp_board.c", "htfp_codec.c", "htfp_logic.c", "rfd_si
 PIN = {"I": 14, "P": 3, "T": 4, "S": 15}  # GPIOB pin numbers (firmware/Core/Inc/main.h)
 
 
-def run_sim() -> dict:
+def run_sim(*args: str) -> dict:
     cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc")
     if not cc:
         raise unittest.SkipTest("no host C compiler")
@@ -37,7 +37,8 @@ def run_sim() -> dict:
                         "-I", str(ROOT / "firmware/Core/Inc"), "-I", str(d),
                         str(ROOT / "tests/host/board_sim.c"), *[str(FW / s) for s in SOURCES],
                         "-lm", "-o", str(d / "board_sim")], check=True)
-        out = subprocess.run([str(d / "board_sim")], check=True, capture_output=True, text=True)
+        out = subprocess.run([str(d / "board_sim"), *args], check=True, capture_output=True, text=True,
+                             timeout=120)
     return json.loads(out.stdout)
 
 
@@ -71,6 +72,12 @@ class BoardSimulation(unittest.TestCase):
                          (2, 2, 2, 115200, "htfp-sik-224k"))
         self.assertTrue(all(s.radio_result == 2 for s in self.status))
         self.assertLess(self.t0, 12.0, "boot (radio fix + AD7193 start) took too long")
+
+    def test_radio_check_finishes_while_the_ui_sends(self):
+        # The UI sent a TIME_SYNC every second all through boot (fw 2.3 never
+        # left the radio check like that); the check still fixed the modem.
+        self.assertGreaterEqual(self.sim["boot_syncs"], 5)
+        self.assertEqual(self.hellos[0].radio_result, 2)
 
     def test_throughput_fits_the_serial_link(self):
         dur = self.sim["end_s"] - self.t0
@@ -226,6 +233,26 @@ class BoardSimulation(unittest.TestCase):
         self.assertGreater(sum(b.n for b in late), 1000)
         gap_blocks = [b for b in self.blocks if self.t0 + 24.0 < b.t_first_us / 1e6 < self.t0 + 26.0]
         self.assertTrue(any(b.flags & P.BLOCK_FLAG_DROPPED for b in gap_blocks))
+
+
+
+class BoardSimulationDeafRadio(unittest.TestCase):
+    """A radio that passes data but never answers +++, while the UI sends a
+    TIME_SYNC every second (the bench, 2026-12-07: fw 2.3 never left the radio
+    check). The board gives up on the radio in bounded time and streams."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sim = run_sim("deaf")
+        cls.frames = list(P.FrameReader().feed(bytes.fromhex(cls.sim["ui_stream"])))
+
+    def test_boot_ends_and_the_board_streams(self):
+        self.assertGreaterEqual(self.sim["boot_syncs"], 5)
+        self.assertLess(self.sim["boot_done_s"], 25.0)
+        hellos = [P.decode_hello(p) for t, p in self.frames if t == P.T_HELLO]
+        self.assertTrue(hellos)
+        self.assertEqual(hellos[0].radio_result, 3)  # no modem
+        self.assertGreater(sum(t == P.T_DATA_BLOCK for t, _ in self.frames), 500)
 
 
 if __name__ == "__main__":

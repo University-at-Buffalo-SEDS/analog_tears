@@ -203,6 +203,12 @@ static void io_flush(void *ctx)
   g_rx_tail = g_rx_head;
 }
 
-static const rfd_io_t g_modem_io = {NULL, io_write, io_read, io_set_baud, io_delay, io_flush};
+static uint32_t io_now_ms(void *ctx)
+{
+  (void)ctx;
+  return HAL_GetTick();
+}
+
+static const rfd_io_t g_modem_io = {NULL, io_write, io_read, io_set_baud, io_delay, io_flush, io_now_ms};
 
 const rfd_io_t *htfp_uart_modem_io(void) { return &g_modem_io; }

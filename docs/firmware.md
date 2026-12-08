@@ -24,10 +24,12 @@ so regenerating from CubeMX keeps them:
 
 1. Outputs off.
 2. SiK radio check (`HTFP_RADIO_CHECK`, default on). In the board simulation
-   boot (check plus AD7193 start) takes 4.3 s with a radio already set up and
-   10.3 s for a factory radio at 57600 that has to be fixed; with no radio
-   answering it gives up after about 10 s. The result is in every STATUS and
-   HELLO.
+   boot (check plus AD7193 start) takes 9.6 s for a factory radio at 57600
+   that has to be fixed; with no radio answering (two tries, 1.5 s apart) it
+   gives up after about 23 s. Every wait in the check has a hard deadline, so
+   the UI already running (a TIME_SYNC every second, never a second of quiet)
+   cannot hold boot: fw 2.3 and earlier could wait in the check forever. The
+   result is in every STATUS and HELLO.
 3. ADC calibration, AD7193 start (FS `HTFP_AD7193_DEFAULT_FS`, default 2).
 
 ## Timing and safety
