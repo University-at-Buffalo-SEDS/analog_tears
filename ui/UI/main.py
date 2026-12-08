@@ -26,7 +26,8 @@ from PyQt6 import QtCore, QtWidgets
 
 import htfp_protocol as P
 import rfd_modem
-from calibration import Calibration
+import calibration
+from calibration import Calibration, pt_volts
 import gs_link
 import gs_pairing
 import ui_settings
@@ -46,6 +47,34 @@ SETTINGS_PATH = ui_settings.SETTINGS_PATH
 save_setting = ui_settings.save_setting
 pt_role_at_start = ui_settings.pt_role_at_start
 PT_ROLES = ui_settings.PT_ROLES
+
+
+GS_LOG_NAME = "gs_link.log"
+
+
+def attach_gs_log(data_dir: Path) -> Optional[Path]:
+    """Always-on log of the GS link (status, errors, buffer, time check) in
+    the data folder, whether or not a recording runs: 2 MB x 5 files."""
+    import logging
+    import logging.handlers
+    lg = logging.getLogger("htfp.gs")
+    lg.setLevel(logging.INFO)
+    path = Path(data_dir) / GS_LOG_NAME
+    for h in lg.handlers:
+        if isinstance(h, logging.handlers.RotatingFileHandler) and Path(h.baseFilename) == path.resolve():
+            return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(path, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    except OSError:
+        return None
+    h.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    lg.addHandler(h)
+    return path
+
+
+def _r(v):
+    return None if v is None else round(v)
 
 
 def default_baud(profile_path: Path) -> int:
@@ -102,6 +131,7 @@ class RadioWorker(QtCore.QThread):
         self._calibration_path = Path(calibration_path)
         self._cal = Calibration.load(self._calibration_path)
         self._data_dir = Path(data_dir)
+        attach_gs_log(self._data_dir)
         self._stop = threading.Event()
         self._inbox: "queue.Queue[tuple]" = queue.Queue()
         self.decoder = LinkDecoder()
@@ -130,6 +160,7 @@ class RadioWorker(QtCore.QThread):
         # calibrated values are not recorded or sent, the UI shows "No sensor".
         self._health = sensor_fault.SensorHealth()
         self._ch1_bad = False      # the newest ch1 conversion was railed / in error
+        self._ch0_bad = False      # the newest ch0 conversion was railed / in error
         self._last_sample_ms: Optional[float] = None
         self._firmware = ""
         self._connected_at = time.monotonic()
@@ -155,7 +186,14 @@ class RadioWorker(QtCore.QThread):
         self.launch = LaunchRecorder(self._data_dir / "LAUNCH", on_event=self._on_launch_event)
         self._last_radio_check: dict = {"result": "skipped" if self.radio.simulate else "pending",
                                         "label": "sim" if self.radio.simulate else "pending", "summary": ""}
-        self._gs = self._make_gs(gs_setup.config())
+        # The station's HTFP calibration (it owns it when it has one): the last
+        # one fetched from this station, kept across restarts so the HTFP
+        # follows it before the station answers again.
+        cfg = gs_setup.config()
+        self._station_cal: Optional[dict] = self._load_station_cal(cfg.url if cfg else None)
+        if self._station_cal is not None:
+            self._cal = Calibration.load(self._calibration_path, self._station_cal)
+        self._gs = self._make_gs(cfg)
 
     # ------------------------------------------------------------------
     # Thread-safe API (called from the GUI thread)
@@ -242,6 +280,10 @@ class RadioWorker(QtCore.QThread):
                     self._send_command(msg[1], msg[2])
                 elif kind == "config":
                     self._send_config(msg[1])
+                elif kind == "gs_calibration":
+                    # Only from the current station (not one replaced since).
+                    if self._gs_cfg is not None and msg[2] == self._gs_cfg.url:
+                        self._on_station_calibration(msg[1])
                 elif kind == "gs_clock":
                     self._on_gs_clock(msg[1])
                 elif kind == "gs_status":
@@ -293,13 +335,68 @@ class RadioWorker(QtCore.QThread):
                 self.status.emit(f"Worker error ({kind}): {e}")
                 self._log_event("error", "worker_error", f"{kind}: {e}")
 
+    # -- the station's HTFP calibration ------------------------------------
+    def _station_cal_path(self) -> Path:
+        return self._data_dir / "station_calibration.json"
+
+    def _load_station_cal(self, url: Optional[str]) -> Optional[dict]:
+        """The cached station calibration, if it came from this station."""
+        if not url:
+            return None
+        try:
+            d = json.loads(self._station_cal_path().read_text())
+        except (OSError, ValueError):
+            return None
+        cal = d.get("calibration") if isinstance(d, dict) and d.get("url") == url else None
+        return cal if isinstance(cal, dict) else None
+
+    def _on_station_calibration(self, cal: Optional[dict], persist: bool = True) -> None:
+        """A new calibration from the current station (GS client), applied at
+        once and cached (persist); or, on a change of station, that
+        station's cached one or None (persist False: the cache is kept)."""
+        if cal == self._station_cal:
+            return
+        changes = calibration.station_changes(self._station_cal, cal)
+        old_rev = (self._station_cal or {}).get("revision")
+        self._station_cal = cal
+        # A re-zero or new fit takes effect from the next block (the worker
+        # swaps the evaluators between blocks): logged with what changed.
+        gs_link.log.info("station calibration r%s -> r%s: %s", old_rev, (cal or {}).get("revision"),
+                         "; ".join(changes) or "no HTFP channel changed")
+        path = self._station_cal_path()
+        try:
+            if not persist:
+                pass
+            elif cal is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"url": self._gs_cfg.url if self._gs_cfg else None,
+                                           "calibration": cal}, indent=1))
+                os.replace(tmp, path)
+        except OSError as e:
+            self._log_event("warning", "station_calibration_cache", str(e))
+        self._reload_calibration()
+        used = Calibration(None, cal)
+        names = {"ch1": "1000 kg", "ch0": "50 kg", "iadc": "PT"}
+        which = [names[k] for k, v in used.sources.items() if v == "station"]
+        text = (f"Station calibration r{used.station_revision}: {', '.join(which)}" if which
+                else "Station calibration: none for the HTFP (local calibration)")
+        self.status.emit(text)
+        self._log_event("info", "station_calibration", text,
+                        extra={"revision": (cal or {}).get("revision"), "channels": which, "changes": changes})
+
     def _reload_calibration(self) -> None:
-        self._cal = Calibration.load(self._calibration_path)
+        self._cal = Calibration.load(self._calibration_path, self._station_cal)
         ok = self._cal.loaded
         self.calibration_status.emit(ok, str(self._calibration_path))
         needs_zero = sensor_fault.pt_needs_zero(self._cal.iadc)
         self.calibration_channels.emit({"ch1": self._cal.ch1.valid, "ch0": self._cal.ch0.valid,
-                                        "iadc": self._cal.iadc.valid, "pt_needs_zero": needs_zero})
+                                        "iadc": self._cal.iadc.valid, "pt_needs_zero": needs_zero,
+                                        "sources": dict(self._cal.sources),
+                                        "station_revision": self._cal.station_revision,
+                                        "station": self._station_cal})
         if needs_zero:
             self.status.emit("PT calibration needs a zero at ambient (0 psi maps to 0 V)")
             self._log_event("warning", "pt_needs_zero", "PT calibration was never zeroed at ambient")
@@ -605,8 +702,23 @@ class RadioWorker(QtCore.QThread):
             newest = max((s for s in samples if s.synced), key=lambda s: s.utc_us, default=None)
             net_now = self._gs.clock.now_ms()
             late = None if newest is None or net_now is None else net_now - newest.utc_us / 1000.0
-            self._time_check.update(self._gs.clock.valid, newest is not None, late)
-            self._gs.time_ok = self._time_check.ok
+            tc = self._time_check
+            before = tc.state
+            tc.max_late_ms = self._gs.max_late_ms
+            tc.update(self._gs.clock.valid, newest is not None, late,
+                      self._gs.clock.offset_ms, self._gs.clock.host_ms())
+            self._gs.time_ok = tc.ok
+            if tc.state != before:
+                # Every change, with the lateness that caused it (gs_link.log).
+                snap = tc.snapshot()
+                gs_link.log.warning(
+                    "time check %s -> %s: block late %s ms (median %s, max %s of the last %d), "
+                    "board synced %s, clock offset %s ms, clock steady %s",
+                    before, tc.state, None if late is None else round(late), _r(snap["late_ms_median"]),
+                    _r(snap["late_ms_max"]), time_check.HISTORY, newest is not None,
+                    _r(self._gs.clock.offset_ms), snap["clock_steady"])
+                self._log_event("warning" if tc.state != time_check.GOOD else "info", "time_check",
+                                f"{before} -> {tc.state}", extra={"late_ms": late, **snap})
         network = self._gs is not None and self._time_check.ok
         health = self._health
         if block is not None:
@@ -636,6 +748,8 @@ class RadioWorker(QtCore.QThread):
             ch0_v = s.volts if s.channel == 0 else rows.ch0_v
             if s.channel == 1:
                 self._ch1_bad = ad_bad[i]
+            elif s.channel == 0:
+                self._ch0_bad = ad_bad[i]
             # Railed / faulted readings get no calibrated value (raw is kept).
             kg1000 = cal.ch1(ch1_v) if ch1_v is not None and not (ch1_fault or self._ch1_bad) else nan
             if s.channel == 0 and not (ad_bad[i] or ch0_fault):
@@ -658,7 +772,16 @@ class RadioWorker(QtCore.QThread):
                 live.append(gs_link.LiveSample(
                     int(t_ms), None if ch1_absent else kg1000, None if ch0_absent else kg50,
                     None if ch1_absent else load, psi if self._tank_pt and not pt_absent else None,
-                    kg1000_absent=ch1_absent, pressure_absent=pt_absent, kg50_absent=ch0_absent))
+                    kg1000_absent=ch1_absent, pressure_absent=pt_absent, kg50_absent=ch0_absent,
+                    # Raw volts only from a channel that is not in fault (and
+                    # not this one bad reading): the station calibrates any raw
+                    # value it gets, whatever the *_absent flags say, so an open
+                    # PT input would read ~0 psi there. Uncalibrated is fine.
+                    kg1000_v=None if (ch1_fault or self._ch1_bad) else ch1_v,
+                    kg50_v=None if (ch0_fault or self._ch0_bad) else ch0_v,
+                    pt_v=(None if s.iadc is None or pt_fault or pt_bad[i] or self._pt_role == "off"
+                          else pt_volts(s.iadc)),
+                    cal_revision=cal.station_revision))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:
@@ -837,12 +960,18 @@ class RadioWorker(QtCore.QThread):
                 cfg.url, upload_token=cfg.upload_token, view_token=cfg.view_token, tls=cfg.tls,
                 on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
                 on_upload=lambda d: self._inbox.put(("gs_upload", d)),
+                on_calibration=lambda cal, url=cfg.url: self._inbox.put(("gs_calibration", cal, url)),
                 on_status=lambda st: self._inbox.put(("gs_status",)))
         except (ValueError, OSError) as e:
             self.status.emit(f"Ground station not used: {e}")
             self._gs_cfg = None
             return None
         gs.pressure_role = self._pt_role
+        if self.radio.simulate:
+            # The simulator streams as simulated: SIM- stream_id and, where the
+            # station takes it, "simulated": true on every batch.
+            gs.simulated = True
+            gs.stream_id = gs_link.SIM_STREAM_PREFIX + gs.stream_id
         if cfg.tls.insecure and cfg.url.lower().startswith("https:"):
             self._log_event("warning", "gs_tls_insecure",
                             f"{cfg.url}: the station's TLS certificate is NOT checked (insecure)")
@@ -853,6 +982,9 @@ class RadioWorker(QtCore.QThread):
         old = self._gs
         if old is not None:
             old.stop()
+        if (cfg.url if cfg else None) != (self._gs_cfg.url if self._gs_cfg else None):
+            # Another station (or none): its calibration is not this one's.
+            self._on_station_calibration(self._load_station_cal(cfg.url if cfg else None), persist=False)
         self._gs_t0_net_ms = None
         self._gs_kind = "idle"
         self._gs = self._make_gs(cfg)

@@ -20,6 +20,13 @@ One background thread (GsClient) does all GS traffic:
   finite (the rest of the sample still goes). A batch never mixes flag
   states. Fields the station reports nulled as out of range
   (<field>_out_of_range) show in the status.
+* Raw volts (feature raw_volts): every sample also carries kg1000_v / kg50_v
+  (AD7193 pin volts) and pt_v (PT connector volts), whether or not the
+  channel is calibrated; never to a station without the feature.
+* Station calibration (feature htfp_calibration): the station owns the
+  HTFP's calibration. A reply naming a new htfp_calibration_revision makes
+  the client fetch HTFP_CAL_ROUTE and hand it to on_calibration; batches
+  computed with it carry calibration_revision (LiveSample.cal_revision).
 * Launch clock: every ingest reply carries launch_clock and t0_utc_ms. Without
   an upload token, GET /api/launch_clock (view_data token) is polled instead.
 * Network time: every reply carries server_utc_ms; with the request's round
@@ -64,7 +71,16 @@ from typing import Callable, Optional
 SCHEMA = "gs26.htfp-live.v1"
 BATCH_PERIOD_S = 0.15
 MAX_BATCH = 1000
-BUFFER_SAMPLES = 10_000          # ~10 s at 1 kHz; the SD upload is the complete record
+# The live buffer holds what the station still takes: samples up to its
+# max_late_ms (reply limits; DEFAULT_MAX_LATE_MS without) behind network time,
+# so an outage of that long is backfilled in time order once it ends (the
+# station drops what it already has). BUFFER_SAMPLES only caps memory (~7 min
+# at the HTFP's ~290 samples/s). Older samples are dropped (totals too_late).
+DEFAULT_MAX_LATE_MS = 30_000.0
+MAX_LATE_MARGIN_MS = 1_000.0
+BUFFER_SAMPLES = 120_000
+HTTP_TIMEOUT_S = 5.0             # over the station's slow replies (2.1-2.3 s seen, 2026-12-07)
+STATS_PERIOD_MS = 10_000.0       # buffer depth and totals to the log this often
 CLOCK_MAX_RTT_MS = 200.0
 CLOCK_SAMPLES = 10
 STREAMING_HOLD_MS = 2000.0        # "streaming" while a batch with samples went out this recently
@@ -87,7 +103,22 @@ BACKOFF_MIN_MS = 250.0           # 429/503 without retry_after_ms: doubling up t
 BACKOFF_MAX_MS = 4000.0
 # Station features (reply `features`) that allow the newer sample shape;
 # without them the client sends what every station accepts.
-FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation")           # show "station nulled: …" this long after a reply reported it
+FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts", "htfp_calibration",
+            "simulated_flag")
+# A simulated board (sim mode, soak runs): every batch says "simulated": true
+# to a station listing SIMULATED_FEATURE, so its recordings can never pass for
+# a real test; the stream_id also starts with SIM_STREAM_PREFIX for any station.
+SIMULATED_FEATURE = "simulated_flag"
+SIM_STREAM_PREFIX = "SIM-"
+# Raw volts per sample (feature raw_volts): sample field -> LiveSample attribute.
+# The cells in AD7193 pin volts, the PT in volts at its connector; sent even
+# for a channel without calibration (the station can calibrate it from them).
+RAW_FIELDS = (("kg1000_v", "kg1000_v"), ("kg50_v", "kg50_v"), ("pt_v", "pt_v"))
+# The station-owned HTFP calibration (feature htfp_calibration): every reply's
+# HTFP_CAL_REVISION_KEY names its revision; a new one is fetched from here.
+HTFP_CAL_ROUTE = "/api/ingest/live/HTFP/calibration"
+HTFP_CAL_REVISION_KEY = "htfp_calibration_revision"
+HTFP_CAL_RETRY_MS = 5000.0           # show "station nulled: …" this long after a reply reported it
 
 log = logging.getLogger("htfp.gs")
 
@@ -280,7 +311,7 @@ def retry_after_ms(reply: dict, headers: dict, default: float = 0.0) -> float:
 class _Http:
     """A kept-alive HTTP(S) connection to the GS."""
 
-    def __init__(self, base_url: str, timeout: float = 2.0, tls: Optional[TlsOptions] = None) -> None:
+    def __init__(self, base_url: str, timeout: float = HTTP_TIMEOUT_S, tls: Optional[TlsOptions] = None) -> None:
         u = urllib.parse.urlsplit(base_url)
         if u.scheme not in ("http", "https") or not u.hostname:
             raise ValueError(f"GS URL must be http(s)://host[:port]: {base_url!r}")
@@ -349,7 +380,7 @@ class GsConfig:
                 f"view_token={'set' if self.view_token else None}, tls={self.tls.mode})")
 
 
-@dataclass
+@dataclass(slots=True)
 class LiveSample:
     """One live sample. A None or non-finite value is left out of the
     sample; the absent flags say a channel has no value at all (no
@@ -363,6 +394,10 @@ class LiveSample:
     kg1000_absent: bool = False     # ch1 uncalibrated or in fault: no kg1000, no load_kg
     pressure_absent: bool = False   # the PT in fault: no tank_psi / chamber_psi
     kg50_absent: Optional[bool] = None   # None: absent iff kg50 is None
+    kg1000_v: Optional[float] = None     # raw: 1000 kg cell, AD7193 pin volts
+    kg50_v: Optional[float] = None       # raw: 50 kg cell, AD7193 pin volts
+    pt_v: Optional[float] = None         # raw: PT connector volts
+    cal_revision: Optional[int] = None   # station calibration revision used (None: local)
 
     def absent(self) -> tuple[bool, bool, bool]:
         """(kg50_absent, kg1000_absent, pressure_absent)"""
@@ -397,6 +432,7 @@ class GsClient(threading.Thread):
                  on_clock: Callable[[GsClock, dict], None],
                  on_upload: Callable[[dict], None] = lambda d: None,
                  on_status: Callable[[dict], None] = lambda st: None,
+                 on_calibration: Callable[[dict], None] = lambda cal: None,
                  stream_id: Optional[str] = None, http: Optional[_Http] = None,
                  tls: Optional[TlsOptions] = None,
                  host_ms: Callable[[], float] = lambda: time.time() * 1000.0,
@@ -411,6 +447,11 @@ class GsClient(threading.Thread):
         self._view_token = view_token
         self._on_clock = on_clock
         self._on_upload = on_upload
+        self._on_calibration = on_calibration
+        # The station's HTFP calibration: the revision last fetched (None:
+        # none yet) and when a failed fetch may be retried (host ms).
+        self.calibration_revision: Optional[int] = None
+        self._cal_retry_ms = 0.0
         self.clock = NetworkClock(host_ms)
         self._host_ms = host_ms
         self._stop = threading.Event()
@@ -434,6 +475,7 @@ class GsClient(threading.Thread):
         self._tokens = SAMPLES_PER_S * BURST_S
         self._tokens_ms: Optional[float] = None
         self._backoff_ms = 0.0
+        self.simulated = False           # set before start() for a simulated board
         self.stream_id = stream_id or f"htfp-{int(host_ms())}"
         self._seq = 0
         self._uploads: deque[tuple[Path, float]] = deque()  # (path, not before host ms)
@@ -441,7 +483,12 @@ class GsClient(threading.Thread):
         self.tank_pressure_source: Optional[dict] = None
         # dropped: oldest samples lost to a full buffer; not_sent: samples in
         # a shape this station does not take (e.g. no kg1000 on an old station).
+        self.max_late_ms = DEFAULT_MAX_LATE_MS     # reply limits.max_late_ms
+        self._next_stats_ms = 0.0
+        self._too_late_unlogged = 0
+        self._next_too_late_log_ms = 0.0
         self.totals = {"accepted": 0, "duplicates": 0, "out_of_range": 0, "refused": 0, "dropped": 0,
+                       "too_late": 0,
                        "not_sent": 0}
         self._next_view_clock_ms = 0.0
         self._next_live_ms = 0.0         # not before (host ms): retry_after_ms / stream_conflict
@@ -480,7 +527,7 @@ class GsClient(threading.Thread):
             return
         with self._lock:
             for s in samples:
-                if len(self._sample_json(s, self._pressure_role)) == 1:
+                if len(self._sample_json(s, self._pressure_role, raw=True)) == 1:
                     continue                         # nothing but the time: no channel has a value
                 if s.utc_ms > self._last_queued_ms:  # strictly increasing ms
                     if len(self._live) == self._live.maxlen:
@@ -505,6 +552,7 @@ class GsClient(threading.Thread):
         self._http.close()
 
     def step(self) -> None:
+        self._log_stats()
         if self._upload_token:
             if self._host_ms() >= self._next_live_ms:
                 self._post_live()
@@ -517,6 +565,10 @@ class GsClient(threading.Thread):
     def _set_status(self, ok: bool, label: str) -> None:
         new = {"ok": ok, "label": label}
         if new != self.status:
+            with self._lock:
+                depth = len(self._live)
+            log.log(logging.INFO if ok else logging.WARNING, "status: %s -> %s (buffer %d samples)",
+                    self.status.get("label"), label, depth)
             self.status = new
             try:
                 self._on_status(dict(new))
@@ -544,9 +596,12 @@ class GsClient(threading.Thread):
         sample needs kg1000 and load_kg; without per_field_validation every
         present channel needs its value (old stations refuse the batch over
         a missing required field, or drop the sample)."""
-        d = self._sample_json(s, self._pressure_role)
+        raw = "raw_volts" in feats
+        d = self._sample_json(s, self._pressure_role, raw=raw)
         if len(d) == 1:
             return False
+        if raw:
+            return True                  # a station with raw volts takes any shape
         kg50_absent, kg1000_absent, _ = s.absent()
         per_field = "per_field_validation" in feats
         if kg1000_absent and "kg1000_absent" not in feats:
@@ -576,6 +631,9 @@ class GsClient(threading.Thread):
             v = lim.get("batches_per_s")
             if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
                 bps = min(v * LIMIT_MARGIN, MAX_BATCHES_PER_S)
+            v = lim.get("max_late_ms")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                self.max_late_ms = float(v)
         self.samples_per_s, self.batches_per_s = float(sps), float(bps)
 
     def _back_off(self, reply: dict, headers: dict) -> None:
@@ -591,6 +649,7 @@ class GsClient(threading.Thread):
         feats = self.features
         self._refill(self._host_ms())
         batch: list[LiveSample] = []
+        self._prune_too_late()
         if self.clock.valid and feats is not None:
             limit = min(MAX_BATCH, int(self._tokens))
             with self._lock:
@@ -600,15 +659,17 @@ class GsClient(threading.Thread):
                     smp = self._live.popleft()
                     if self._sendable(smp, feats):
                         batch.append(smp)
-                    else:
+                    elif len(self._sample_json(smp, self._pressure_role)) > 1:
                         self.totals["not_sent"] += 1
+                    # else raw volts only, for a station that takes none: nothing lost
                 self._live.extendleft(reversed(batch))
         feats = feats or frozenset()
         # One set of absent flags per batch: a batch ends where a channel's
         # absence changes (the rest goes in the next one).
         if batch:
-            flags = batch[0].absent()
-            n = next((i for i, s in enumerate(batch) if s.absent() != flags), len(batch))
+            flags, rev = batch[0].absent(), batch[0].cal_revision
+            n = next((i for i, s in enumerate(batch) if s.absent() != flags or s.cal_revision != rev),
+                     len(batch))
             batch = batch[:n]
         else:
             flags = (bool(self.kg50_absent), bool(self.kg1000_absent), bool(self.pressure_absent))
@@ -617,12 +678,16 @@ class GsClient(threading.Thread):
         body = {"schema": SCHEMA, "source": "HTFP", "stream_id": self.stream_id, "seq": self._seq,
                 "tank_pressure_disabled": self.tank_pressure_disabled,
                 "kg50_absent": kg50_absent,
-                "samples": [self._sample_json(s, self._pressure_role) for s in batch]}
+                "samples": [self._sample_json(s, self._pressure_role, raw="raw_volts" in feats) for s in batch]}
         # Only to a station that advertises them: older ones refuse unknown fields.
         if "kg1000_absent" in feats:
             body["kg1000_absent"] = kg1000_absent
         if "pressure_absent" in feats:
             body["pressure_absent"] = pressure_absent and self._pressure_role != "off"
+        if self.simulated and SIMULATED_FEATURE in feats:
+            body["simulated"] = True
+        if "htfp_calibration" in feats and batch and batch[0].cal_revision is not None:
+            body["calibration_revision"] = int(batch[0].cal_revision)
         self._tokens -= len(batch)
         if self._pressure_role == "chamber":
             # Only when needed: stations before pressure_role refuse unknown
@@ -647,6 +712,7 @@ class GsClient(threading.Thread):
         if status == 200:
             self._learn(reply)
             self._backoff_ms = 0.0
+            self._follow_calibration(reply)
         if isinstance(reply.get("server_utc_ms"), (int, float)):
             self.clock.add(t_send, t_recv, reply["server_utc_ms"])
         if "launch_clock" in reply:
@@ -705,10 +771,77 @@ class GsClient(threading.Thread):
         names = [f.upper() for f, t in sorted(self._nulled.items()) if now_ms - t <= NULLED_HOLD_MS]
         return f"; station nulled: {', '.join(names)} out of range" if names else ""
 
+    def _prune_too_late(self) -> None:
+        """Drop buffered samples the station would refuse as too late (only
+        those: the rest of a backlog still goes, in time order)."""
+        net = self.clock.now_ms()
+        if net is None:
+            return
+        oldest_ok = net - (self.max_late_ms - MAX_LATE_MARGIN_MS)
+        n = 0
+        with self._lock:
+            while self._live and self._live[0].utc_ms < oldest_ok:
+                self._live.popleft()
+                n += 1
+            self.totals["too_late"] += n
+        self._too_late_unlogged += n
+        now = self._host_ms()
+        if self._too_late_unlogged and now >= self._next_too_late_log_ms:
+            log.warning("dropped %d buffered samples older than the station takes (%.0f s; %d in all)",
+                        self._too_late_unlogged, self.max_late_ms / 1000.0, self.totals["too_late"])
+            self._too_late_unlogged = 0
+            self._next_too_late_log_ms = now + STATS_PERIOD_MS
+
+    def _log_stats(self) -> None:
+        now = self._host_ms()
+        if now < self._next_stats_ms:
+            return
+        self._next_stats_ms = now + STATS_PERIOD_MS
+        with self._lock:
+            depth = len(self._live)
+            span = (self._live[-1].utc_ms - self._live[0].utc_ms) / 1000.0 if depth > 1 else 0.0
+        log.info("status %s; buffer %d samples (%.1f s); time ok %s; totals %s", self.status.get("label"),
+                 depth, span, self.time_ok, self.totals)
+
+    def _follow_calibration(self, reply: dict) -> None:
+        """Fetch the station's HTFP calibration when the reply names a revision
+        not fetched yet (or, the first time, names none). A failed fetch keeps
+        the calibration in use and is retried after HTFP_CAL_RETRY_MS; a
+        station that drops the feature (or a lost connection) changes
+        nothing: the HTFP keeps the station calibration it has."""
+        if "htfp_calibration" not in (self.features or ()):
+            return
+        rev = reply.get(HTFP_CAL_REVISION_KEY)
+        if not isinstance(rev, int) or isinstance(rev, bool):
+            rev = None
+        if self.calibration_revision is not None and (rev is None or rev == self.calibration_revision):
+            return
+        if self._host_ms() < self._cal_retry_ms:
+            return
+        try:
+            status, data, _ = self._http.request("GET", HTFP_CAL_ROUTE, self._upload_token)
+            cal = json.loads(data.decode("utf-8")) if status == 200 else None
+        except (OSError, ValueError) as e:
+            log.warning("station HTFP calibration: %s", tls_error_label(e) or type(e).__name__)
+            cal = None
+            status = None
+        if not isinstance(cal, dict) or not isinstance(cal.get("channels"), dict):
+            if status is not None:
+                log.warning("station HTFP calibration: HTTP %s", status)
+            self._cal_retry_ms = self._host_ms() + HTFP_CAL_RETRY_MS
+            return
+        got = cal.get("revision")
+        self.calibration_revision = got if isinstance(got, int) and not isinstance(got, bool) else (rev or 0)
+        try:
+            self._on_calibration(cal)
+        except Exception:
+            log.exception("station HTFP calibration callback")
+
     @staticmethod
-    def _sample_json(s: LiveSample, role: str = "ox_tank") -> dict:
+    def _sample_json(s: LiveSample, role: str = "ox_tank", raw: bool = False) -> dict:
         """A sample as the contract has it: an absent channel's fields are
-        left out, so is any value that is None or not finite."""
+        left out, so is any value that is None or not finite. raw: also the
+        raw volts (only to a station listing raw_volts)."""
         kg50_absent, kg1000_absent, pressure_absent = s.absent()
         d = {"utc_ms": int(s.utc_ms)}
         if not kg1000_absent:
@@ -720,6 +853,11 @@ class GsClient(threading.Thread):
             d["kg50"] = round(s.kg50, 4)
         if not pressure_absent and _finite(s.pressure_psi) and role != "off":
             d["chamber_psi" if role == "chamber" else "tank_psi"] = round(s.pressure_psi, 3)
+        if raw:
+            for field, attr in RAW_FIELDS:
+                v = getattr(s, attr)
+                if _finite(v):
+                    d[field] = float(f"{v:.9g}")
         return d
 
     def _poll_view(self) -> None:

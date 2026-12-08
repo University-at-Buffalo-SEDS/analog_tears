@@ -1,4 +1,5 @@
 """Calibration model: migration, fits, tare, capture checks, saving."""
+import copy
 import json
 import math
 import random
@@ -345,6 +346,82 @@ class Kg50Unloading(unittest.TestCase):
         self.assertTrue(cal.ch0.valid)
         self.assertFalse(cal.ch1.valid)
         self.assertTrue(cal.loaded)
+
+
+class StationOwnedCalibration(unittest.TestCase):
+    """The ground station owns the HTFP's calibration when it has one
+    (htfp_kg1000 / htfp_kg50 / htfp_pt); the local file fills the rest."""
+
+    LOCAL = {"version": 2, "revision": 3, "weights_kg": [], "extra_channels": {
+        "ch1": {"linear": {"m": 100000.0, "b": 0.0}, "zero_raw": None, "points": [], "fit": None},
+        "ch0": {"linear": {"m": 2000.0, "b": 0.0}, "zero_raw": None, "points": [], "fit": None}}}
+    STATION = {"revision": 12, "channels": {
+        "htfp_kg1000": {"linear": {"m": 150000.0, "b": 0.0}, "zero_raw": 0.0001, "points": [], "fit": None},
+        "htfp_kg50": {"linear": {"m": None, "b": None}, "zero_raw": None, "points": [], "fit": None},
+        "htfp_pt": {"fit": {"type": "poly2", "a": 1.0, "b": 200.0, "c": 0.0, "x0": 0.5}, "zero_raw": 0.5}}}
+
+    def test_station_channels_win_and_the_rest_stay_local(self):
+        cal = C.Calibration(self.LOCAL, self.STATION)
+        self.assertEqual(cal.sources, {"ch1": "station", "ch0": "local", "iadc": "station"})
+        self.assertEqual(cal.station_revision, 12)
+        self.assertAlmostEqual(cal.ch1(0.0011), 150000.0 * 0.001)
+        self.assertAlmostEqual(cal.ch0(0.001), 2.0)                       # no usable station fit: local
+        counts = 1.5 / C.PT_V_PER_COUNT                                    # 1.5 V at the connector
+        self.assertAlmostEqual(cal.iadc(counts), (1.0 + 200.0), places=6)  # x = 1 V past the zero
+        self.assertTrue(cal.iadc.station_default)                          # no "needs a zero" prompt
+
+    def test_without_the_station_it_is_the_local_file(self):
+        for station in (None, {"revision": 4, "channels": {}}, {"revision": 4, "channels": "junk"}):
+            cal = C.Calibration(self.LOCAL, station)
+            self.assertEqual(set(cal.sources.values()), {"local"})
+            self.assertIsNone(cal.station_revision)
+            self.assertAlmostEqual(cal.ch1(0.001), 100.0)
+            self.assertIsInstance(cal.iadc, C.StationPtEval)
+
+    def test_a_station_calibration_alone_counts_as_loaded(self):
+        cal = C.Calibration(None, self.STATION)
+        self.assertTrue(cal.loaded)
+        self.assertFalse(cal.ch0.valid)
+
+
+class StationReZero(unittest.TestCase):
+    """The station's Re-zero changes only zero_raw (and the revision): the
+    HTFP moves to the new zero at once and never adds its own on top."""
+
+    FIT = {"type": "poly2", "a": 2.0e6, "b": 150000.0, "c": 0.0, "x0": 0.0}
+
+    def station(self, zero, rev):
+        return {"revision": rev, "channels": {
+            "htfp_kg1000": {"linear": {"m": None, "b": None}, "zero_raw": zero, "points": [], "fit": dict(self.FIT)}}}
+
+    def test_a_re_zero_moves_only_the_zero(self):
+        a, b = C.Calibration(None, self.station(0.0001, 4)), C.Calibration(None, self.station(0.0003, 5))
+        base = lambda raw: self.FIT["a"] * raw * raw + self.FIT["b"] * raw   # noqa: E731
+        for raw in (0.0, 0.0003, 0.002, 0.01):
+            self.assertAlmostEqual(a.ch1(raw), base(raw) - base(0.0001), places=6)
+            self.assertAlmostEqual(b.ch1(raw), base(raw) - base(0.0003), places=6)
+        self.assertAlmostEqual(b.ch1(0.0003), 0.0)                     # the new zero reads 0
+        self.assertEqual(b.station_revision, 5)
+
+    def test_no_local_tare_on_top_of_the_station_zero(self):
+        local = {"version": 2, "revision": 1, "weights_kg": [], "extra_channels": {
+            "ch1": {"linear": {"m": 999.0, "b": 7.0}, "zero_raw": 0.005, "points": [], "fit": None}}}
+        with_local = C.Calibration(local, self.station(0.0001, 4))
+        alone = C.Calibration(None, self.station(0.0001, 4))
+        for raw in (0.0, 0.002):
+            self.assertEqual(with_local.ch1(raw), alone.ch1(raw))
+
+    def test_the_log_says_what_changed(self):
+        s4, s5 = self.station(0.0001, 4), self.station(0.0003, 5)
+        self.assertEqual(C.station_changes(s4, s5), ["1000 kg re-zeroed (zero_raw 0.0001 -> 0.0003)"])
+        refit = copy.deepcopy(s5)
+        refit["channels"]["htfp_kg1000"]["fit"]["b"] = 151000.0
+        self.assertEqual(C.station_changes(s5, refit), ["1000 kg fit changed"])
+        self.assertEqual(C.station_changes(None, s4), ["1000 kg now station-owned"])
+        self.assertEqual(C.station_changes(s4, None), ["1000 kg no longer station-owned (local calibration)"])
+        removed = self.station(None, 6)                                # the zero removed (undo of a first zero)
+        self.assertEqual(C.station_changes(s4, removed), ["1000 kg re-zeroed (zero_raw 0.0001 -> None)"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1013,8 +1013,21 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_calibration_channels(self, valid: dict) -> None:
         """Which channels the loaded calibration covers (worker, on each reload)."""
         self._cal_valid = dict(valid)
+        if self._cal_window is not None:
+            self._cal_window.set_station(valid.get("station"))
         names = (("ch1", "1000 kg"), ("ch0", "50 kg"), ("iadc", "PT"))
-        self.calib_channels_lbl.setText(" · ".join(f"{n}: {'calibrated' if valid.get(k) else 'none'}" for k, n in names))
+        sources = valid.get("sources") or {}
+        rev = valid.get("station_revision")
+
+        def state(k: str) -> str:
+            if not valid.get(k):
+                return "none"
+            return f"station r{rev}" if sources.get(k) == "station" else "calibrated"
+
+        self.calib_channels_lbl.setText(" · ".join(f"{n}: {state(k)}" for k, n in names))
+        self.calib_channels_lbl.setToolTip(
+            "station rN: the ground station's calibration (it owns the HTFP's), revision N; "
+            "local edits to that channel are not applied while the station has one")
         self._pt_needs_zero = bool(valid.get("pt_needs_zero"))
         self.pt_zero_warn_lbl.setVisible(self._pt_needs_zero)
         self.set_kg50_absent(not valid.get("ch0"))
@@ -1301,6 +1314,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._cal_window.activateWindow()
             return
         self._cal_window = CalibrationWindow(self._get_calibration_filename())
+        self._cal_window.set_station((self._cal_valid or {}).get("station"))
         self._cal_window.saved.connect(self._on_calibration_window_saved)
         self._cal_window.closed.connect(self._on_calibration_window_closed)
         self._cal_window.resize(1280, 900)

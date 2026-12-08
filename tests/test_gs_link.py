@@ -106,6 +106,10 @@ class FakeGs(http.server.ThreadingHTTPServer):
         self.next_replies = []             # [(status, body, headers)] for the next ingest POSTs
         self.features = None               # a list: the reply advertises these (a newer station)
         self.limits = None
+        # The station-owned HTFP calibration (GET G.HTFP_CAL_ROUTE).
+        self.htfp_cal = None               # the body served, or None: 404
+        self.cal_gets = 0
+        self.cal_status = 200
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -165,14 +169,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._send(404, {})
 
 
+def _do_get(self):
+    gs = self.server
+    if self.headers.get("Authorization") != "Bearer gsu1.test":
+        return self._send(401, {})
+    if self.path == G.HTFP_CAL_ROUTE:
+        gs.cal_gets += 1
+        if gs.htfp_cal is None or gs.cal_status != 200:
+            return self._send(gs.cal_status if gs.htfp_cal is not None else 404, {"status": "error"})
+        return self._send(200, gs.htfp_cal)
+    self._send(404, {})
+
+
+Handler.do_GET = _do_get
+
+RAW = dict(kg1000_v=0.00123, kg50_v=-0.000456, pt_v=2.5)
+STATION_CAL = {"revision": 7, "channels": {
+    "htfp_kg1000": {"linear": {"m": 150000.0, "b": 0.0}, "zero_raw": 0.0001, "points": [], "fit": None},
+    "htfp_kg50": None,
+    "htfp_pt": {"linear": {"m": 200.0, "b": 0.0}, "zero_raw": None, "points": [], "fit": None}}}
+
+
 class Client(unittest.TestCase):
     def setUp(self):
         self.gs = FakeGs()
         threading.Thread(target=self.gs.serve_forever, daemon=True).start()
-        self.clocks, self.uploads = [], []
+        self.clocks, self.uploads, self.cals_received = [], [], []
         self.c = G.GsClient(f"http://127.0.0.1:{self.gs.server_address[1]}", upload_token="gsu1.test",
                             view_token=None, on_clock=lambda c, s: self.clocks.append(c),
-                            on_upload=self.uploads.append, stream_id="htfp-test")
+                            on_upload=self.uploads.append, stream_id="htfp-test",
+                            on_calibration=self.cals_received.append)
 
     def tearDown(self):
         self.c._http.close()
@@ -359,6 +385,200 @@ class Client(unittest.TestCase):
             self.assertIn("load_kg", smp)
         self.assertNotIn("tank_psi", sent[1])        # a faulted PT: the old station counts it missing
         self.assertEqual(self.c.totals["not_sent"], 3)
+
+    # ---- raw volts and the station-owned calibration --------------------
+    def test_raw_volts_go_only_to_a_station_that_takes_them(self):
+        t = None
+        for feats in (None, ["kg1000_absent", "pressure_absent", "per_field_validation"],
+                      ["kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts"]):
+            self.gs.features = feats
+            self.c.step()
+            t = int(self.c.clock.now_ms()) if t is None else t + 10
+            self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0, **RAW)])
+            self.c.step()
+            smp = self.gs.batches[-1]["samples"][0]
+            if feats and "raw_volts" in feats:
+                self.assertEqual((smp["kg1000_v"], smp["kg50_v"], smp["pt_v"]), (0.00123, -0.000456, 2.5))
+            else:
+                self.assertFalse({"kg1000_v", "kg50_v", "pt_v"} & set(smp))
+                self.assertEqual(smp["kg1000"], 1.0)
+
+    def test_raw_volts_stream_for_channels_without_calibration(self):
+        """Nothing calibrated: only raw volts, which a raw_volts station takes
+        (it can calibrate from them) and an older one never sees, uncounted."""
+        none = dict(kg1000_absent=True, pressure_absent=True, kg50_absent=True)
+        self.gs.features = ["kg1000_absent", "pressure_absent", "per_field_validation"]
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, None, None, None, None, **none, **RAW)])
+        self.c.step()
+        self.assertEqual(self.gs.batches[-1]["samples"], [])
+        self.assertEqual(self.c.totals["not_sent"], 0)
+        self.gs.features.append("raw_volts")
+        self.c.step()
+        self.c.queue_samples([G.LiveSample(t + 1, None, None, None, None, **none, **RAW)])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertTrue(b["kg1000_absent"] and b["kg50_absent"] and b["pressure_absent"])
+        self.assertEqual(b["samples"], [{"utc_ms": t + 1, "kg1000_v": 0.00123, "kg50_v": -0.000456, "pt_v": 2.5}])
+
+    def test_station_calibration_is_fetched_per_revision(self):
+        self.gs.htfp_cal = STATION_CAL
+        self.c.step()                                   # features unknown: nothing fetched
+        self.assertEqual(self.gs.cal_gets, 0)
+        self.gs.features = ["htfp_calibration"]
+        self.gs.extra_reply = {G.HTFP_CAL_REVISION_KEY: 7}
+        self.c.step()
+        self.assertEqual((self.gs.cal_gets, self.cals_received), (1, [STATION_CAL]))
+        self.assertEqual(self.c.calibration_revision, 7)
+        self.c.step()
+        self.c.step()
+        self.assertEqual(self.gs.cal_gets, 1)           # same revision: not again
+        new = {**STATION_CAL, "revision": 8}
+        self.gs.htfp_cal = new
+        self.gs.extra_reply = {G.HTFP_CAL_REVISION_KEY: 8}
+        self.c.step()
+        self.assertEqual((self.gs.cal_gets, self.cals_received[-1]), (2, new))
+
+    def test_a_failed_fetch_keeps_the_calibration_and_retries_later(self):
+        host = [1_000_000.0]
+        self.c._host_ms = lambda: host[0]
+        self.gs.net_offset_ms = 5_000.0 + time.time() * 1000 - host[0]
+        self.gs.features = ["htfp_calibration"]
+        self.gs.htfp_cal = STATION_CAL
+        self.gs.cal_status = 500
+        self.gs.extra_reply = {G.HTFP_CAL_REVISION_KEY: 7}
+        self.c.step()
+        self.c.step()
+        self.assertEqual((self.gs.cal_gets, self.cals_received), (1, []))   # no retry storm
+        host[0] += G.HTFP_CAL_RETRY_MS
+        self.gs.cal_status = 200
+        self.c.step()
+        self.assertEqual((self.gs.cal_gets, self.cals_received), (2, [STATION_CAL]))
+        # The feature gone (an older station, a lost link): the calibration stays.
+        self.gs.features = []
+        self.c.step()
+        self.assertEqual(self.cals_received, [STATION_CAL])
+
+    def test_batches_say_which_station_revision_their_values_follow(self):
+        self.gs.features = ["kg1000_absent", "pressure_absent", "per_field_validation", "htfp_calibration"]
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+        self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0),
+                              G.LiveSample(t + 1, 1.0, 5.0, 1.0, 600.0, cal_revision=7),
+                              G.LiveSample(t + 2, 1.0, 5.0, 1.0, 600.0, cal_revision=7)])
+        for _ in range(3):
+            self.c.step()
+        bodies = [b for b in self.gs.batches if b["samples"]]
+        self.assertEqual([(b.get("calibration_revision"), len(b["samples"])) for b in bodies], [(None, 1), (7, 2)])
+
+    # ---- outages: buffer, backfill, the station's lateness limit --------
+    def outage(self, seconds, max_late_ms=None, rate=290):
+        """Stream, lose the station for `seconds` while samples keep coming,
+        then reconnect: returns (queued utc list, accepted utc list)."""
+        host = [time.time() * 1000.0]
+        self.c._host_ms = lambda: host[0]
+        self.c.clock.host_ms = lambda: host[0]
+        self.gs.net_offset_ms = 5_000.0 + time.time() * 1000 - host[0]
+        self.gs.limits = {"batches_per_s": 20, "samples_per_s": 2500,
+                          **({"max_late_ms": max_late_ms} if max_late_ms else {})}
+        self.c.step()
+        real = self.c._http.request
+        queued, t = [], int(self.c.clock.now_ms())
+
+        def tick(dt_ms, up):
+            nonlocal t
+            n = int(rate * dt_ms / 1000.0)
+            batch = [G.LiveSample(t + i * 1000 // rate, 1.0, 5.0, 1.0, 600.0) for i in range(n)]
+            t += n * 1000 // rate
+            queued.extend(x.utc_ms for x in batch)
+            self.c.queue_samples(batch)
+            host[0] += dt_ms
+            self.c._http.request = real if up else fail
+            self.c._next_live_ms = 0.0
+            self.c.step()
+
+        def fail(*a, **k):
+            raise TimeoutError("timed out")
+        for _ in range(10):
+            tick(150, True)
+        for _ in range(int(seconds * 1000 / 150)):
+            tick(150, False)
+        for _ in range(400):
+            tick(150, True)
+        self.c._http.request = real
+        got = [smp["utc_ms"] for b in self.gs.batches for smp in b["samples"]]
+        return queued, got
+
+    def test_a_two_minute_outage_is_backfilled_in_time_order(self):
+        queued, got = self.outage(120, max_late_ms=300_000)
+        self.assertEqual(self.c.max_late_ms, 300_000)
+        self.assertEqual(got, sorted(got))
+        self.assertEqual(set(got), set(queued))           # nothing lost
+        self.assertEqual(self.c.totals["too_late"] + self.c.totals["dropped"], 0)
+
+    def test_without_a_station_limit_only_what_it_takes_is_kept(self):
+        queued, got = self.outage(60)
+        self.assertEqual(self.c.max_late_ms, G.DEFAULT_MAX_LATE_MS)
+        self.assertGreater(self.c.totals["too_late"], 0)  # older than 30 s: dropped and counted
+        self.assertEqual(self.c.totals["refused"], 0)     # never sent to be refused
+        lost = set(queued) - set(got)
+        self.assertTrue(lost and max(lost) < max(got))
+        # The newest ~29 s of the outage arrived late, in order.
+        self.assertGreater(len(set(got) & set(queued[-int(290 * 40):])), 290 * 25)
+
+    def test_raw_batches_match_the_station_fixture(self):
+        """GS dev f2f67bf fixtures: the raw-volts request, its reply, the calibration."""
+        fx = json.loads((FIX / "htfp-live-request-raw.json").read_text())
+        reply = json.loads((FIX / "htfp-live-reply-raw.json").read_text())
+        self.gs.features = reply["features"]
+        self.gs.extra_reply = {G.HTFP_CAL_REVISION_KEY: reply[G.HTFP_CAL_REVISION_KEY]}
+        self.gs.htfp_cal = json.loads((FIX / "htfp-calibration.json").read_text())
+        self.c.pressure_role = "off"
+        self.c.step()
+        for f in ("raw_volts", "htfp_calibration"):
+            self.assertIn(f, self.c.features)
+        self.assertEqual(self.cals_received, [self.gs.htfp_cal])
+        t = int(self.c.clock.now_ms())
+        none = dict(kg1000_absent=True, pressure_absent=True, kg50_absent=True)
+        self.c.queue_samples([G.LiveSample(t + i, None, None, None, None, **none, kg1000_v=s["kg1000_v"],
+                                           kg50_v=s["kg50_v"], pt_v=s["pt_v"], cal_revision=1)
+                              for i, s in enumerate(fx["samples"])])
+        self.c.step()
+        b = self.gs.batches[-1]
+        self.assertLessEqual(set(b) - {"samples"}, set(fx) | {"tank_pressure_disabled"})
+        self.assertEqual(b["calibration_revision"], fx["calibration_revision"])
+        for sent, want in zip(b["samples"], fx["samples"]):
+            self.assertLessEqual(set(sent), set(want))
+            for k in ("kg1000_v", "kg50_v", "pt_v"):
+                self.assertAlmostEqual(sent[k], want[k], places=12)
+
+    def test_the_station_calibration_fixture_evaluates(self):
+        import calibration as C
+        cal = C.Calibration(None, json.loads((FIX / "htfp-calibration.json").read_text()))
+        self.assertEqual(cal.sources, {"ch1": "station", "ch0": "local", "iadc": "local"})
+        self.assertEqual(cal.station_revision, 1)
+        z = 0.0004925000248476863
+        self.assertAlmostEqual(cal.ch1(z), 0.0, places=9)                    # its zero reads 0
+        self.assertAlmostEqual(cal.ch1(0.01054260041564703), 24875.5 * (0.01054260041564703 - z), places=6)
+
+    def test_a_simulated_stream_says_so_where_the_station_takes_it(self):
+        self.c.simulated = True
+        t = None
+        for feats, flagged in ((["kg1000_absent"], False), (["kg1000_absent", G.SIMULATED_FEATURE], True)):
+            self.gs.features = feats
+            self.c.step()
+            t = int(self.c.clock.now_ms()) if t is None else t + 10
+            self.c.queue_samples([G.LiveSample(t, 1.0, 5.0, 1.0, 600.0)])
+            self.c.step()
+            b = self.gs.batches[-1]
+            self.assertEqual(b.get("simulated"), True if flagged else None)
+        self.c.simulated = False
+        self.c.step()
+        self.assertNotIn("simulated", self.gs.batches[-1])
+
+    def test_the_http_timeout_outlasts_the_stations_slow_replies(self):
+        self.assertGreaterEqual(self.c._http._timeout, 5.0)
 
     def test_features_are_relearned_after_a_connection_error(self):
         self.gs.features = ["kg1000_absent"]

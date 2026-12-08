@@ -394,28 +394,99 @@ def kg1000_with_kg50_unloading(kg1000: float, kg50: float) -> float:
     return kg1000 + max(0.0, -kg50)
 
 
-class Calibration:
-    """What the radio worker needs: ch1/ch0/iadc evaluators."""
+# The ground station owns the HTFP's calibration when it has one
+# (htfp-live-ingest.md; GET /api/ingest/live/HTFP/calibration): its channel
+# for each HTFP channel, in the same shape. Raw units: the cells in AD7193 pin
+# volts (as ch1/ch0 here), the PT in volts at the PT connector (pt_volts).
+STATION_CHANNELS = {"ch1": "htfp_kg1000", "ch0": "htfp_kg50", "iadc": "htfp_pt"}
 
-    def __init__(self, cfg: Optional[dict]) -> None:
+
+class StationChannelPtEval:
+    """counts -> psig with the station's htfp_pt channel (on connector volts)."""
+
+    # The station's calibration is the reference: no "needs a zero" prompt.
+    station_default = True
+    name = "station calibration"
+
+    def __init__(self, ch: Optional[dict]) -> None:
+        self._volts = ChannelEval(ch)
+        self.valid = self._volts.valid
+
+    def __call__(self, counts: float) -> float:
+        return self._volts(pt_volts(counts))
+
+
+def station_channel(station: Optional[dict], key: str) -> Optional[dict]:
+    """The station's channel for an HTFP channel key (ch1/ch0/iadc), or None
+    when the station has none (or it holds no usable fit)."""
+    chans = (station or {}).get("channels")
+    ch = chans.get(STATION_CHANNELS[key]) if isinstance(chans, dict) else None
+    if not isinstance(ch, dict):
+        return None
+    ch = _clean_channel(ch)
+    return ch if ChannelEval(ch).valid else None
+
+
+def station_changes(old: Optional[dict], new: Optional[dict]) -> list[str]:
+    """What a new station calibration changes, per HTFP channel, for the log:
+    "1000 kg re-zeroed (zero_raw a -> b)", "PT fit changed", "50 kg now
+    station-owned", "50 kg no longer station-owned (local)"."""
+    names = {"ch1": "1000 kg", "ch0": "50 kg", "iadc": "PT"}
+    out = []
+    for key, name in names.items():
+        a, b = station_channel(old, key), station_channel(new, key)
+        if a is None and b is None:
+            continue
+        if a is None:
+            out.append(f"{name} now station-owned")
+        elif b is None:
+            out.append(f"{name} no longer station-owned (local calibration)")
+        else:
+            za, zb = a.get("zero_raw"), b.get("zero_raw")
+            rest_a = {k: v for k, v in a.items() if k != "zero_raw"}
+            rest_b = {k: v for k, v in b.items() if k != "zero_raw"}
+            if rest_a != rest_b:
+                out.append(f"{name} fit changed")
+            elif za != zb:
+                out.append(f"{name} re-zeroed (zero_raw {za!r} -> {zb!r})")
+    return out
+
+
+class Calibration:
+    """What the radio worker needs: ch1/ch0/iadc evaluators.
+
+    station: the ground station's HTFP calibration ({"revision", "channels"}),
+    or None. A channel the station calibrates uses the station's; the others
+    use the local file (the PT: the station's fixed PX309 line, StationPtEval).
+    sources[key] says which: "station" or "local"."""
+
+    def __init__(self, cfg: Optional[dict], station: Optional[dict] = None) -> None:
         self.cfg = cfg
-        self.ch1 = ChannelEval(get_channel(cfg, "ch1"))
-        self.ch0 = ChannelEval(get_channel(cfg, "ch0"))
-        # The PT uses the station's calibration for now (StationPtEval); the
-        # file's PT points are kept (iadc_file) but not applied.
+        self.station = station
+        st = {k: station_channel(station, k) for k in STATION_CHANNELS}
+        self.ch1 = ChannelEval(st["ch1"] or get_channel(cfg, "ch1"))
+        self.ch0 = ChannelEval(st["ch0"] or get_channel(cfg, "ch0"))
+        # The file's PT points are kept (iadc_file) but not applied.
         self.iadc_file = ChannelEval(get_channel(cfg, "iadc"))
-        self.iadc = StationPtEval()
+        self.iadc = StationChannelPtEval(st["iadc"]) if st["iadc"] else StationPtEval()
+        self.sources = {k: "station" if st[k] else "local" for k in STATION_CHANNELS}
+        rev = (station or {}).get("revision")
+        # The station revision these values follow (None: none from the station).
+        self.station_revision: Optional[int] = (
+            int(rev) if any(st.values()) and isinstance(rev, int) and not isinstance(rev, bool) else None)
 
     @classmethod
-    def load(cls, path: str | Path) -> "Calibration":
+    def load(cls, path: str | Path, station: Optional[dict] = None) -> "Calibration":
         try:
-            return cls(load_file(path))
+            cfg = load_file(path)
         except Exception:
-            return cls(None)
+            cfg = None
+        return cls(cfg, station)
 
     @property
     def loaded(self) -> bool:
-        return self.cfg is not None and (self.ch1.valid or self.ch0.valid or self.iadc_file.valid)
+        return (self.cfg is not None and (self.ch1.valid or self.ch0.valid or self.iadc_file.valid)) \
+            or self.station_revision is not None
 
 
 def fit_mode_of(ch: Optional[dict]) -> str:

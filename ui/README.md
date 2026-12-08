@@ -276,6 +276,32 @@ and `docs/integration/external-board-sd-format.md`). The HTFP only sends data
 to the ground station (live samples and the launch files); the station never
 sequences or controls the HTFP.
 
+### Raw volts and the station's calibration
+
+- **Raw volts.** To a station that lists `raw_volts` in its reply `features`,
+  every live sample also carries `kg1000_v` and `kg50_v` (AD7193 pin volts)
+  and `pt_v` (volts at the PT connector), also for a channel with no
+  calibration or in fault: the station can calibrate the HTFP from them. An
+  older station never sees these fields (it refuses unknown ones).
+- **The station owns the calibration.** A station that lists
+  `htfp_calibration` names its HTFP calibration revision in every reply; on a
+  new revision the UI fetches `GET /api/ingest/live/HTFP/calibration`
+  (channels `htfp_kg1000`, `htfp_kg50`, `htfp_pt`, the calibration file's
+  shape; the PT channel on connector volts) and applies it at once. A channel
+  the station calibrates uses the station's; the others keep the local file
+  (the PT: the fixed PX309 line). Batches computed with it say
+  `calibration_revision`. The header's calibration line shows `station rN`
+  for such a channel; local edits to it are not applied while the station has
+  one.
+- The last station calibration is kept in `Data/station_calibration.json`
+  with its station URL and used from the start for that station (before it
+  answers). Losing the station, or a station that drops the feature, changes
+  nothing; pairing with another station uses that station's (or none).
+- The field, route and feature names are the contract proposed to the station
+  (2026-12-07) and live in `gs_link.py` (`RAW_FIELDS`, `HTFP_CAL_ROUTE`,
+  `HTFP_CAL_REVISION_KEY`, `FEATURES`) and `calibration.py`
+  (`STATION_CHANNELS`).
+
 ### Setting up the ground station link
 
 1. **Pair.** In the GS app open **Settings › Ground Station › Pair extra
@@ -362,9 +388,26 @@ Tokens are never logged.
   replaces those with 80 % of the station's figures (batches capped at 10/s).
   A backlog drains at that pace instead of 1000-sample batches.
   Backoff: after `429` ("GS rate limit; resending") or `503` ("GS recorder
-  busy; resending") the UI keeps its buffer (about 10 s) and resends after
+  busy; resending") the UI keeps its buffer and resends after
   `retry_after_ms` (or `Retry-After`), else after 250 ms doubling up to 4 s.
-  A full buffer drops the oldest samples (counted). After `409 stream_conflict`
+  **Outages:** the buffer keeps every sample the station still takes, up to
+  its `limits.max_late_ms` behind network time (30 s when the station does
+  not say; 120 000 samples at most), and backfills it in time order once the
+  station answers again (it drops what it already has). Older samples are
+  dropped and counted (`too_late`); a full buffer drops the oldest (counted).
+  The HTTP timeout is 5 s (the station's replies have taken 2.3 s).
+- **Time check.** Samples count as GS network time (and stream) while the
+  board's time agrees with the station's (`time_check.py`), judged per
+  block from how late its newest sample arrives: within −250 ms..+1 s, or,
+  once the UI's network clock has been steady for 140 s (every sync the
+  board holds was sent on it), anything the station takes (−2 s up to its
+  lateness limit), since then lateness is only the radio delivering late.
+  Five blocks in a row flip it either way. (Before 2026-12-07 a radio running
+  over 1 s behind stopped the stream and those samples were never sent: the
+  station's 98 s and 110 s gaps that evening.)
+- **GS link log.** `Data/gs_link.log` (always on, 2 MB × 5) has every GS
+  status change, every time-check change with the lateness that caused it,
+  the buffer depth and totals every 10 s, and dropped samples. After `409 stream_conflict`
   (another HTFP is already streaming to the station; only one at a time) it
   shows "another HTFP is streaming to this station; retrying", keeps its
   buffer and tries again after `retry_after_ms` (2 s). Launch-file uploads

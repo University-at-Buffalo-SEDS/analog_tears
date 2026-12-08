@@ -252,6 +252,10 @@ class CalibrationWindow(QtWidgets.QWidget):
         self._dialog: Optional[SequenceDialog] = None
         self.cfg: dict = C.default_calibration()
         self.base_revision = 0
+        # The ground station's HTFP calibration (it owns a channel it has one
+        # for): such a channel is shown read-only, zeroed and calibrated at
+        # the station, never here (no local tare on top of the station's).
+        self.station: Optional[dict] = None
         self._build()
         self._load(initial=True)
         self._stall_timer = QtCore.QTimer(self)
@@ -267,6 +271,21 @@ class CalibrationWindow(QtWidgets.QWidget):
     @property
     def key(self) -> str:
         return self.sensor.channel
+
+    def station_channel(self, key: Optional[str] = None) -> Optional[dict]:
+        return C.station_channel(self.station, key or self.key)
+
+    @property
+    def station_owned(self) -> bool:
+        return self.station_channel() is not None
+
+    def set_station(self, station: Optional[dict]) -> None:
+        """The station calibration changed (or went away): refresh, and
+        abort a capture on a channel the station now owns."""
+        self.station = station
+        if self.capture_busy and self.station_owned:
+            self.abort_capture("the ground station now owns this channel's calibration")
+        self._refresh()
 
     @property
     def dirty(self) -> bool:
@@ -382,6 +401,10 @@ class CalibrationWindow(QtWidgets.QWidget):
         zrow.addWidget(self.pt_zero_lbl, 1)
         zrow.addWidget(self.pt_zero_btn)
         sl.addLayout(zrow)
+        self.station_lbl = label("", notice="info")
+        self.station_lbl.setWordWrap(True)
+        self.station_lbl.hide()
+        sl.addWidget(self.station_lbl)
         lay.addWidget(sel)
 
         cols = QtWidgets.QHBoxLayout()
@@ -975,7 +998,15 @@ class CalibrationWindow(QtWidgets.QWidget):
         live = self._live_value()
         ch = C.get_channel(self.cfg, self.key)
         self.m_live.set(self.unit.fmt(live), None if live is not None else "muted")
-        cal = C.evaluate(ch, live) if (ch is not None and live is not None) else None
+        st = self.station_channel()
+        if st is not None:
+            # What the HTFP applies: the station's channel (the PT on connector volts).
+            raw = None if live is None else (C.pt_volts(live) if self.key == "iadc" else live)
+            cal = None if raw is None else C.evaluate(st, raw)
+            self.m_cal.title.setText("CALIBRATED (STATION)")
+        else:
+            cal = C.evaluate(ch, live) if (ch is not None and live is not None) else None
+            self.m_cal.title.setText("CALIBRATED")
         self.m_cal.set("—" if cal is None else f"{cal:.3f} {self.sensor.expected_unit}", "accent" if cal is not None else "muted")
         if live is not None:
             self.live_line.setPos(live * (1e3 if self.unit.volts else 1.0))
@@ -1028,9 +1059,18 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.cont_seq_btn.setVisible((self.direction == INCREASING and has_zero) or
                                      (self.direction == DECREASING and npts > 0))
         self.finish_zero_btn.setVisible(self.direction == DECREASING and npts > 0 and not has_zero)
+        owned = self.station_owned
         for w in (self.cont_seq_btn, self.finish_zero_btn, self.capture_zero_btn, self.add_point_btn,
                   self.refit_btn, self.reset_btn, self.apply_linear_btn, self.remove_point_btn, self.remove_zero_btn):
-            w.setEnabled(not busy)
+            w.setEnabled(not busy and not owned)
+        self.new_seq_btn.setEnabled(not busy and not owned)
+        rev = (self.station or {}).get("revision")
+        self.station_lbl.setVisible(owned)
+        self.station_lbl.setText(
+            f"The ground station owns this channel's calibration (revision {rev}): zero and calibrate it "
+            "at the station (its Re-zero moves only the zero). The station's calibration is what the HTFP "
+            "uses; the local entries below are kept in the file but not applied, and are read-only here."
+            if owned else "")
         for b in self.sensor_btns.values():
             b.setEnabled(not busy)
         self.settle_unit.setText(self.unit.label)
@@ -1040,6 +1080,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         # which needs no zero: no prompt for the file's PT points.
         needs_zero = (self.key == "iadc" and not getattr(C.Calibration(None).iadc, "station_default", False)
                       and sensor_fault.pt_needs_zero(C.ChannelEval(ch)))
+        needs_zero = needs_zero and not owned
         self.pt_zero_lbl.setVisible(needs_zero)
         self.pt_zero_btn.setVisible(needs_zero)
         self.pt_zero_btn.setEnabled(not busy)

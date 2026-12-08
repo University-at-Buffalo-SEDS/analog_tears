@@ -313,6 +313,7 @@ class WorkerFaults(unittest.TestCase):
 
         class StubGs:
             kg50_absent = kg1000_absent = pressure_absent = False
+            max_late_ms = 30_000.0
 
             def __init__(self):
                 self.queued = []
@@ -321,6 +322,10 @@ class WorkerFaults(unittest.TestCase):
 
                 class Clock:
                     valid = True
+                    offset_ms = 0.0
+
+                    def host_ms(self):
+                        return 0.0
 
                     def settled(self, s):
                         return True
@@ -348,12 +353,19 @@ class WorkerFaults(unittest.TestCase):
             early = [G.GsClient._sample_json(x) for x in gs.queued]
             self.assertTrue(early and all("kg1000" not in d and "load_kg" not in d for d in early))
             self.assertTrue(all("tank_psi" in d and "kg50" in d for d in early[5:]))   # the rest still goes
+            # A railed 1000 kg reading sends no raw volts either (the station
+            # calibrates any raw value); the healthy channels' raw volts go.
+            raw = [G.GsClient._sample_json(x, raw=True) for x in gs.queued]
+            self.assertTrue(all("kg1000_v" not in d for d in raw))
+            self.assertTrue(all("pt_v" in d and "kg50_v" in d for d in raw[5:]))
             gs.queued.clear()
             self.run_blocks(1.0, ch1_code=0, t0=t)
             self.assertTrue(gs.kg1000_absent)
             last = gs.queued[-1]
             self.assertEqual(last.absent(), (False, True, False))
             self.assertEqual(set(G.GsClient._sample_json(last)), {"utc_ms", "kg50", "tank_psi"})
+            self.assertEqual(set(G.GsClient._sample_json(last, raw=True)),
+                             {"utc_ms", "kg50", "tank_psi", "kg50_v", "pt_v"})
         finally:
             L.block_samples = orig
 
