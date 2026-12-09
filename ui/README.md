@@ -98,7 +98,7 @@ Each input is checked continuously (`sensor_fault.py`). A reading is bad when:
 | input | bad reading |
 |---|---|
 | 50 kg (ch0), 1000 kg (ch1) | AD7193 pin voltage at full scale, \|V\| ≥ 0.98 × 25.8 mV (the AD7193 clamps an out-of-range result to code 0 / 0xFFFFFF and sets its ERR bit; the board sends ERR per block, so a block with ERR and no railed conversion marks all its conversions bad) |
-| PT | below 0.45 V or above 4.6 V at the transducer (0.5–4.5 V PT; 342 / 3496 counts at 760 counts per PT volt, from the bench's 1.70 V → 1.04 V at PA0), or, while the board is Idle, a block whose counts scatter more than 12 counts (standard deviation about the block's own straight line, so a ramp is not noise; a connected PT is within a few counts, the floating J4 input jumped ±70). In a fire noise neither raises nor clears a fault (a rough chamber PT is real) |
+| PT | below 0.45 V or above 4.6 V at the transducer (0.5–4.5 V PT; 342 / 3496 counts at 760 counts per PT volt, from the bench's 1.70 V → 1.04 V at PA0), or, while the board is Idle, a block whose counts scatter more than 12 counts (standard deviation about the block's own straight line, so a ramp is not noise; a connected PT is within a few counts, the floating J4 input jumped ±70). In a fire noise neither raises nor clears a fault (a rough chamber PT is real): while the board is not Idle, and from 60 s before to 20 s after the ground station's T0, because the board stays Idle when the station fires. In that window a PT already in fault for noise keeps its warning, but its readings are recorded and sent |
 
 A channel goes into **fault** after 0.5 s (and at least 10 readings) of bad
 readings without a good one, and leaves it after 1 s (and 10) of good readings

@@ -721,13 +721,18 @@ class RadioWorker(QtCore.QThread):
                                 f"{before} -> {tc.state}", extra={"late_ms": late, **snap})
         network = self._gs is not None and self._time_check.ok
         health = self._health
+        # The station's countdown and burn: a rough chamber pressure is real
+        # there, although the board itself is still Idle.
+        burn = sensor_fault.in_burn_window(
+            self._gs_t0_net_ms, self._gs.clock.now_ms() if self._gs is not None else None,
+            max((s.utc_us / 1000.0 for s in samples if s.synced), default=None))
         if block is not None:
-            ad_bad, pt_bad, events = health.feed_block(block, samples, state, self._tank_pt)
+            ad_bad, pt_bad, events = health.feed_block(block, samples, state, self._tank_pt, burn)
             for ev in events:
                 self._on_sensor_fault(ev)
         else:
             ad_bad, pt_bad = [False] * len(samples), [False] * len(samples)
-        ch0_fault, ch1_fault, pt_fault = (health.faulted(c) for c in ("ch0", "ch1", "pt"))
+        ch0_fault, ch1_fault, pt_fault = (health.withheld(c, burn) for c in ("ch0", "ch1", "pt"))
         # A faulted 50 kg cell counts as not fitted: kg50_absent, load = kg1000.
         ch0_absent = not cal.ch0.valid or ch0_fault
         # The GS batch flags (htfp-live-ingest.md): an uncalibrated or faulted

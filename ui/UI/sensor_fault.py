@@ -62,8 +62,11 @@ PT_NOISE_STD_COUNTS = 12.0
 PT_NOISE_MIN_N = 8
 # Only while the board is Idle: in a fire a real chamber PT can be rough
 # (combustion), so noise neither raises nor clears a fault then; the range
-# checks always apply.
+# checks always apply. When the ground station fires the motor the board stays
+# Idle, so the station's T0 opens the same exemption (in_burn_window).
 STATE_IDLE = 0
+BURN_BEFORE_S = 60.0
+BURN_AFTER_S = 20.0
 
 # Calibrated 0 psi this far from the PT's 0.5 V point means the calibration
 # was never zeroed at ambient (e.g. b = 0: 0 psi at 0 V).
@@ -198,6 +201,15 @@ def block_pt_verdicts(iadc: Sequence[Optional[int]], idle: bool) -> list[tuple[O
     return out
 
 
+def in_burn_window(t0_ms: Optional[float], *times_ms: Optional[float]) -> bool:
+    """Any of the times (ms, the same clock as T0) lies from BURN_BEFORE_S
+    before the station's T0 to BURN_AFTER_S after it. The last known T0 is
+    enough: losing the station during the countdown changes nothing."""
+    if t0_ms is None:
+        return False
+    return any(t is not None and -BURN_BEFORE_S * 1e3 <= t - t0_ms <= BURN_AFTER_S * 1e3 for t in times_ms)
+
+
 @dataclass
 class Transition:
     channel: str        # ch0 | ch1 | pt
@@ -226,6 +238,12 @@ class SensorHealth:
     def faulted(self, channel: str) -> bool:
         return self.q[channel].faulted
 
+    def withheld(self, channel: str, burn: bool = False) -> bool:
+        """In fault, and its readings must not be used. In the burn window a PT
+        that is only "noisy" still counts: the warning stays, the data goes."""
+        q = self.q[channel]
+        return q.faulted and not (burn and channel == "pt" and q.reason == "noisy")
+
     def snapshot(self) -> dict:
         return {c: {"fault": q.faulted, "reason": q.reason if q.faulted else ""} for c, q in self.q.items()}
 
@@ -234,11 +252,11 @@ class SensorHealth:
         self.q["pt"].reset()
 
     def feed_block(self, block: P.DataBlock, samples, state: int,
-                   pt_on: bool = True) -> tuple[list[bool], list[bool], list[Transition]]:
+                   pt_on: bool = True, burn: bool = False) -> tuple[list[bool], list[bool], list[Transition]]:
         ad = block_ad_verdicts(block, [s.volts for s in samples],
                                [s.channel for s in samples] if self.per_channel_errors else None)
         has_pt = pt_on and any(s.iadc is not None for s in samples)
-        pt = block_pt_verdicts([s.iadc for s in samples], state == STATE_IDLE) if has_pt else \
+        pt = block_pt_verdicts([s.iadc for s in samples], state == STATE_IDLE and not burn) if has_pt else \
             [(None, "")] * len(samples)
         events: list[Transition] = []
         ad_bad, pt_bad = [], []

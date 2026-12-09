@@ -369,6 +369,98 @@ class WorkerFaults(unittest.TestCase):
         finally:
             L.block_samples = orig
 
+    # A burn fired by the station: the board stays Idle, the chamber is rough.
+    BURN_T0_S = 5.0
+
+    def run_burn(self, seconds, rms_psi, t0=0, station=True, now_ms=None, center=2240):
+        """Blocks of rough pressure (590 psig is ~2240 counts) while the board
+        is Idle; returns the live samples queued for the station."""
+        import random
+
+        class Clock:
+            valid, offset_ms = True, 0.0
+
+            def host_ms(self):
+                return 0.0
+
+            def now_ms(self):
+                return clock_now[0]
+
+        class StubGs:
+            kg50_absent = kg1000_absent = pressure_absent = False
+            max_late_ms = 30_000.0
+            clock = Clock()
+            queued = []
+
+            def queue_samples(self, samples):
+                self.queued = self.queued + samples
+        clock_now = [None]
+        gs = self.w._gs = StubGs()
+        self.w._gs_t0_net_ms = self.BURN_T0_S * 1000.0 if station else None
+        rng = random.Random(7)
+        counts = rms_psi / C.STATION_PT_PSI_PER_V / C.PT_V_PER_COUNT
+        t, seq = t0, 0
+        while t < t0 + seconds * 1e6:
+            pt = [int(round(rng.gauss(center, counts))) for _ in range(24)]
+            block, samples = make_block(seq, int(t), [(i & 1, ok_code()) for i in range(24)], pt)
+            for x in samples:
+                x.utc_us, x.synced = x.board_us, True
+            clock_now[0] = max(x.utc_us for x in samples) / 1000.0 + 100.0 if now_ms is None else now_ms(t)
+            self.w._handle_samples(samples, main_batch(), block)
+            t += 24_000
+            seq += 1
+        return gs.queued, t
+
+    def assert_all_pressure(self, queued):
+        import gs_link as G
+        self.assertGreater(len(queued), 100)
+        sent = [G.GsClient._sample_json(x, raw=True) for x in queued]
+        self.assertTrue(all("pt_v" in d for d in sent))
+        self.assertTrue(all(x.pressure_psi is not None and math.isfinite(x.pressure_psi) for x in queued))
+        self.assertFalse(any(x.pressure_absent for x in queued))
+
+    def test_a_rough_burn_fired_by_the_station_loses_no_pressure(self):
+        for rms in (4, 10, 50):
+            with self.subTest(rms_psi=rms):
+                self.setUp()
+                queued, _ = self.run_burn(3.0, rms, t0=5_000_000)
+                self.assert_all_pressure(queued)
+                self.assertFalse(self.w._health.faulted("pt"))
+                cols = __import__("recording").CSV_COLUMNS
+                rows = [dict(zip(cols, ln.rstrip("\n").split(","))) for _, ln, _ in list(self.w._recent)]
+                self.assertTrue(rows and all(r["pressure_psi"] != "" for r in rows))
+
+    def test_a_noise_fault_before_the_countdown_does_not_hide_the_burn(self):
+        self.run_burn(1.0, 20, station=False)
+        self.assertTrue(self.w._health.faulted("pt"))
+        queued, _ = self.run_burn(3.0, 10, t0=5_000_000)
+        self.assert_all_pressure(queued)
+        self.assertTrue(self.w._health.faulted("pt"))        # the warning stays
+
+    def test_losing_the_station_in_the_countdown_keeps_the_window(self):
+        # No station time any more: the samples' own time and the last T0 do.
+        queued, _ = self.run_burn(5.0, 10, t0=3_000_000, now_ms=lambda t: None)
+        self.assertEqual(queued, [x for x in queued if not x.pressure_absent])
+        self.assertFalse(self.w._health.faulted("pt"))
+        self.assertTrue(F.in_burn_window(self.w._gs_t0_net_ms, None, 8_000.0))
+
+    def test_an_open_input_outside_the_window_is_still_no_sensor(self):
+        queued, t = self.run_burn(1.0, 20, t0=26_000_000, center=1350)   # T+21 s
+        self.assertTrue(self.w._health.faulted("pt"))
+        self.assertTrue(queued[-1].pressure_absent and queued[-1].pt_v is None)
+
+    def test_out_of_range_pressure_is_withheld_in_the_window_too(self):
+        queued, _ = self.run_burn(1.0, 0, t0=5_000_000, center=4090)
+        self.assertTrue(self.w._health.faulted("pt"))
+        self.assertTrue(all(x.pt_v is None for x in queued))
+
+    def test_burn_window_edges(self):
+        w = F.in_burn_window
+        self.assertFalse(w(None, 0.0))
+        self.assertFalse(w(100_000.0, None))
+        self.assertTrue(w(100_000.0, 40_000.0) and w(100_000.0, 120_000.0))
+        self.assertFalse(w(100_000.0, 39_999.0) or w(100_000.0, 120_001.0))
+
 
 def main_batch():
     import main
