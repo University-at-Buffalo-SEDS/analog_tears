@@ -1161,7 +1161,7 @@ class RadioWorker(QtCore.QThread):
 
     def _export_launch_file(self, path: str) -> None:
         try:
-            out = gs_sd_export.export(Path(path), cal_cfg=self._cal.cfg,
+            out = gs_sd_export.export(Path(path), cal=self._cal,
                                       pressure_role=self._pt_role, firmware=self._firmware,
                                       kg50_absent=True if not self._cal.ch0.valid else None)
         except Exception as e:

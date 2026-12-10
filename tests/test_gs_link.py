@@ -857,6 +857,46 @@ class SdExport(unittest.TestCase):
             # A second export gets the next number.
             self.assertEqual(X.export(self.make_launch_csv(d)).name, "HTFP_LAUNCH_0002.CSV")
 
+    def test_a_channel_without_a_fit_never_stops_the_export(self):
+        import calibration as C
+        cfg = C.default_calibration()
+        C.set_manual_linear(cfg, "ch1", 158000.0, 0.0)
+        cfg["extra_channels"]["ch0"] = {**C.empty_channel(), "zero_raw": 1e-4}      # a zero, no points
+        cfg["extra_channels"]["iadc"] = C.empty_channel()                           # reset and saved
+        with tempfile.TemporaryDirectory() as d:
+            for kw in ({"cal_cfg": cfg}, {"cal": C.Calibration(cfg)}):
+                line = next(l for l in X.export(self.make_launch_csv(Path(d)), **kw).read_text().splitlines()
+                            if l.startswith("# calibration"))
+                self.assertIn("kg1000_slope=158000", line)
+                self.assertNotIn("kg50_slope", line)
+
+    def test_withheld_pressure_goes_raw_with_the_calibration_used(self):
+        import calibration as C
+        cfg = C.default_calibration()
+        C.set_manual_linear(cfg, "ch1", 158000.0, 0.0)
+        C.set_manual_linear(cfg, "iadc", 0.5, 0.0)                                  # the file's PT: never applied
+        pt = {"linear": {"m": 210.0, "b": 1.5}, "zero_raw": 0.01, "points": [], "fit": None}
+        kg = {"linear": {"m": 150000.0, "b": 0.0}, "zero_raw": None, "points": [], "fit": None}
+        station = {"revision": 3, "channels": {"htfp_kg1000": kg, "htfp_kg50": None, "htfp_pt": pt}}
+        with tempfile.TemporaryDirectory() as d:
+            src = self.make_launch_csv(Path(d))
+            rows = src.read_text().splitlines()
+            col = rows[0].split(",").index("pressure_psi")
+            r = rows[4].split(",")                                                  # one ch1 row, i = 3
+            r[col] = ""
+            src.write_text("\n".join(rows[:4] + [",".join(r)] + rows[5:]) + "\n")
+            text = X.export(src, cal=C.Calibration(cfg), pressure_role="chamber").read_text().splitlines()
+            got = [l.split(",") for l in text if ",chamber_pressure_v," in l and not l.startswith("#")]
+            self.assertEqual([x[3] == "" for x in got], [False, True, False])
+            self.assertEqual((got[1][6], got[1][4]), ("", "2048"))
+            self.assertAlmostEqual(float(got[1][5]), 2048 * C.PT_V_PER_COUNT, places=6)
+            self.assertIn("# pt-calibration,sensor=chamber_pressure_v,input=connector_volts,source=default,"
+                          "fit=linear,m=200,b=0", text)
+            self.assertFalse(any("slope_psi_per_code" in l for l in text))
+            text = X.export(src, cal=C.Calibration(cfg, station), pressure_role="chamber").read_text()
+            self.assertIn("source=station,revision=3,fit=linear,m=210,b=1.5,zero_raw=0.01", text)
+            self.assertIn("kg1000_slope=150000", text)                              # the station's, as applied
+
     def test_tank_off_and_unsynced(self):
         with tempfile.TemporaryDirectory() as d:
             out = X.export(self.make_launch_csv(Path(d), network=False, tank=False), tank_pressure_disabled=True)

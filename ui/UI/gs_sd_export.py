@@ -19,7 +19,10 @@ says kg50_absent=1 on its format line (external-board-sd-format.md 2.2/2.4).
 
 timestamp_ms is the GS network UTC (time_source=network) when the row was on
 the GS clock, else the board's uptime ms (time_source=local, kept but never
-aligned by the station). Uncalibrated readings are left out.
+aligned by the station). Uncalibrated readings are left out, except a PT
+reading the app withheld (taken for a faulty input): its row has the raw code
+and volts and an empty value, and "# pt-calibration" says which calibration
+the app used, so the station can rebuild it.
 """
 from __future__ import annotations
 
@@ -37,7 +40,7 @@ IADC_FULL = 4095
 IADC_VREF = 3.3
 # raw_units V for the PT: volts at the transducer connector (the board's
 # R5/R6 divider undone), the same volts the station's PT calibration uses.
-from calibration import PT_V_PER_COUNT  # noqa: E402
+from calibration import PT_V_PER_COUNT, STATION_PT_PSI_PER_V  # noqa: E402
 NAME_RE = re.compile(r"^HTFP_LAUNCH_(\d+)\.CSV$", re.IGNORECASE)
 
 
@@ -84,13 +87,14 @@ def calibration_line(cal_cfg: Optional[dict], pt_name: Optional[str] = "tank") -
             continue
         fit = ch.get("fit") or {}
         lin = ch.get("linear") or {}
-        if (fit.get("type") or "linear").startswith("linear") and lin:
+        # A channel with a zero but no fit has no slope to write.
+        if (fit.get("type") or "linear").startswith("linear") and lin.get("m") is not None:
             if name == pt_name:
                 keys.append(f"{name}_slope_psi_per_code={_fmt(float(lin.get('m', 0)), 9)}")
-                keys.append(f"{name}_intercept_psi={_fmt(float(lin.get('b', 0)), 6)}")
+                keys.append(f"{name}_intercept_psi={_fmt(float(lin.get('b') or 0), 6)}")
             else:
                 keys.append(f"{name}_slope={_fmt(float(lin.get('m', 0)), 6)}")
-                keys.append(f"{name}_intercept={_fmt(float(lin.get('b', 0)), 6)}")
+                keys.append(f"{name}_intercept={_fmt(float(lin.get('b') or 0), 6)}")
         if fit:
             keys.append(f"{name}_fit={fit.get('type', 'linear')}")
             for k in ("a", "b", "c", "d", "e", "x0"):
@@ -101,18 +105,45 @@ def calibration_line(cal_cfg: Optional[dict], pt_name: Optional[str] = "tank") -
     return "# calibration," + ",".join(keys)
 
 
+def used_config(cal) -> dict:
+    """The load cell channels the app applied (the station's or its own), as a
+    calibration file for calibration_line."""
+    return {"extra_channels": {k: v for k, v in cal.used.items() if k != "iadc" and v}}
+
+
+def pt_calibration_line(cal, sensor: str) -> str:
+    """The PT calibration the app applied, on volts at the connector."""
+    keys = [f"sensor={sensor}", "input=connector_volts"]
+    ch = cal.used.get("iadc")
+    if not ch:
+        keys += ["source=default", "fit=linear", f"m={STATION_PT_PSI_PER_V:g}", "b=0"]
+    else:
+        keys += ["source=station", f"revision={(cal.station or {}).get('revision')}"]
+        fit, lin = ch.get("fit") or {}, ch.get("linear") or {}
+        kind = fit.get("type") or "linear"
+        if kind.startswith("poly"):
+            keys.append(f"fit={kind}")
+            keys += [f"{k}={float(fit[k]):.12g}" for k in ("a", "b", "c", "d", "e", "x0") if fit.get(k) is not None]
+        else:
+            keys += ["fit=linear", f"m={float(lin['m']):.12g}", f"b={float(lin.get('b') or 0):.12g}"]
+        if ch.get("zero_raw") is not None:
+            keys.append(f"zero_raw={float(ch['zero_raw']):.12g}")
+    return "# pt-calibration," + ",".join(keys)
+
+
 PT_SENSORS = {"ox_tank": "tank_pressure_v", "chamber": "chamber_pressure_v"}
 
 
 def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict] = None,
            pressure_role: Optional[str] = None, tank_pressure_disabled: bool = False,
-           kg50_absent: Optional[bool] = None,
+           kg50_absent: Optional[bool] = None, cal=None,
            firmware: str = "", ad_rate_hz: float = 600.0) -> Optional[Path]:
     """Convert one UI launch CSV. Returns the new file, or None when it had no
     calibrated rows (nothing the GS could use). pressure_role ox_tank |
     chamber | off; tank_pressure_disabled=True alone means off. kg50_absent:
     True drops any kg50 rows; None decides from the rows (no calibrated kg50
-    reading at all means absent)."""
+    reading at all means absent). cal: the calibration.Calibration in use,
+    instead of cal_cfg."""
     role = pressure_role or ("off" if tank_pressure_disabled else "ox_tank")
     if role not in ("ox_tank", "chamber", "off"):
         raise ValueError(f"pressure_role {role!r}")
@@ -122,12 +153,14 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
     out_dir.mkdir(parents=True, exist_ok=True)
     rows: list[str] = []
     seq = 0
-    any_network = False
+    any_network = any_value = False
 
-    def row(ts: int, mono: float, ticks: int, sensor: str, value: float, code, raw, source: str) -> None:
-        nonlocal seq
-        rows.append(",".join((str(ts), _fmt(mono, 3), sensor, _fmt(value), "" if code is None else str(code),
-                              "" if raw is None else _fmt(raw, 9), _fmt(value), source, "", "",
+    def row(ts: int, mono: float, ticks: int, sensor: str, value: Optional[float], code, raw, source: str) -> None:
+        nonlocal seq, any_value
+        any_value |= value is not None
+        text = "" if value is None else _fmt(value)     # never 0: that is a measured 0
+        rows.append(",".join((str(ts), _fmt(mono, 3), sensor, text, "" if code is None else str(code),
+                              "" if raw is None else _fmt(raw, 9), text, source, "", "",
                               str(ticks), "1000000", str(seq))))
         seq += 1
 
@@ -151,7 +184,7 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
                     row(ts, mono, board_us, "kg1000_v", kg, None if v is None else volts_to_ad_code(v), v, source)
                 psi = _num(r.get("pressure_psi"))
                 raw = _num(r.get("pressure_raw"))
-                if pt_sensor and psi is not None:
+                if pt_sensor and (psi is not None or raw is not None):
                     row(ts, mono, board_us, pt_sensor, psi, None if raw is None else int(raw),
                         None if raw is None else raw * PT_V_PER_COUNT, source)
                 load = _num(r.get("load_kg"))
@@ -162,7 +195,7 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
                 v = _num(r.get("ch0_v"))
                 if kg is not None:
                     row(ts, mono, board_us, "kg50_v", kg, None if v is None else volts_to_ad_code(v), v, source)
-    if not rows:
+    if not any_value:
         return None
     if kg50_absent is None:
         kg50_absent = not any(",kg50_v," in r for r in rows)
@@ -183,12 +216,15 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
         "# seds-sd-records,kg1000_v:v=kg:a=code:r=V:c=kg,"
         + ("" if kg50_absent else "kg50_v:v=kg:a=code:r=V:c=kg,")
         + (f"{pt_sensor}:v=psig:a=code:r=V:c=psig," if pt_sensor else "") + "load_kg:v=kg",
+        calibration_line(used_config(cal), None) if cal is not None else
         calibration_line(cal_cfg, {"ox_tank": "tank", "chamber": "chamber"}.get(role)),
         f"# channel=kg1000_v,source_node=HTFP,adc=AD7193,adc_channel=1,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
     ]
     if not kg50_absent:
         header.append(f"# channel=kg50_v,source_node=HTFP,adc=AD7193,adc_channel=0,raw_units=V,"
                       f"converted_units=kg,sample_rate_hz={rate}")
+    if pt_sensor and cal is not None:
+        header.append(pt_calibration_line(cal, pt_sensor))
     if pt_sensor:
         header.append(f"# channel={pt_sensor},source_node=HTFP,adc=STM32_ADC,raw_units=V,converted_units=psig,"
                       f"sample_rate_hz={rate}")

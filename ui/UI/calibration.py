@@ -562,6 +562,9 @@ class Calibration:
         self.iadc_file = ChannelEval(get_channel(cfg, "iadc"))
         self.iadc = StationChannelPtEval(st["iadc"]) if st["iadc"] else StationPtEval()
         self.sources = {k: "station" if st[k] else "local" for k in STATION_CHANNELS}
+        # The channels applied; None for the PT: the fixed PX309 line.
+        self.used = {"ch1": st["ch1"] or get_channel(cfg, "ch1"), "ch0": st["ch0"] or get_channel(cfg, "ch0"),
+                     "iadc": st["iadc"]}
         rev = (station or {}).get("revision")
         # The station revision these values follow (None: none from the station).
         self.station_revision: Optional[int] = (
