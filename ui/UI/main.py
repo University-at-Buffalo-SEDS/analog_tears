@@ -154,6 +154,9 @@ class RadioWorker(QtCore.QThread):
         self._gs_t0_net_ms: Optional[float] = None
         self._gs_kind = "idle"
         self._report = control.ControlReport()   # the HTFP in place of the DAQ
+        # A simulated board never changes a station's calibration.
+        self.sync_calibration = not self.radio.simulate
+        self._cal_refused: Optional[tuple] = None    # (channels, message) the station refused
         self._last_block_mono: Optional[float] = None
         self._block_gap_s = 0.0
         self._next_gap_log = 0.0
@@ -290,6 +293,11 @@ class RadioWorker(QtCore.QThread):
                     # Only from the current station (not one replaced since).
                     if self._gs_cfg is not None and msg[2] == self._gs_cfg.url:
                         self._on_station_calibration(msg[1])
+                elif kind == "gs_calibration_sent":
+                    if self._gs_cfg is not None and msg[2] == self._gs_cfg.url:
+                        self._on_calibration_sent(msg[1])
+                elif kind == "resolve_calibration":
+                    self._resolve_calibration(msg[1], msg[2])
                 elif kind == "gs_clock":
                     self._on_gs_clock(msg[1])
                 elif kind == "gs_status":
@@ -361,6 +369,7 @@ class RadioWorker(QtCore.QThread):
         once and cached (persist); or, on a change of station, that
         station's cached one or None (persist False: the cache is kept)."""
         if cal == self._station_cal:
+            self._sync_calibration()
             return
         changes = calibration.station_changes(self._station_cal, cal)
         old_rev = (self._station_cal or {}).get("revision")
@@ -393,8 +402,61 @@ class RadioWorker(QtCore.QThread):
         self._log_event("info", "station_calibration", text,
                         extra={"revision": (cal or {}).get("revision"), "channels": which, "changes": changes})
 
+    def _on_calibration_sent(self, d: dict) -> None:
+        names = " and ".join({"htfp_kg1000": "1000 kg", "htfp_kg50": "50 kg"}.get(c, c) for c in sorted(d["channels"]))
+        if d["ok"]:
+            text = f"Calibration {names}: sent to the station (revision {d['revision']})"
+        else:
+            text = f"Calibration {names}: the station refused it: {d['message']}"
+            if d["final"]:
+                self._cal_refused = (d["channels"], d["message"])
+        self._log_event("info" if d["ok"] else "warning", "calibration_sent", text)
+        self._reload_calibration()
+        self.status.emit(text)
+
+    def resolve_calibration(self, key: str, use: str) -> None:
+        """The operator's choice for a channel: "htfp" sends this app's
+        calibration to the station, "station" takes the station's."""
+        self._inbox.put(("resolve_calibration", key, use))
+
+    def _resolve_calibration(self, key: str, use: str) -> None:
+        self._cal_refused = None
+        calibration.mark_sync(self._calibration_path, key,
+                              calibration.sync_entry(self._station_cal, key) if use == "htfp" else None)
+        self._log_event("info", "calibration_choice", f"{key}: {use}")
+        self._reload_calibration()
+
+    def _station_cal_fresh(self) -> bool:
+        """The station's calibration was read over this connection (not the copy
+        kept from last time)."""
+        rev = getattr(self._gs, "calibration_revision", None)
+        return rev is not None and (self._station_cal or {}).get("revision") == rev
+
+    def _sync_calibration(self) -> None:
+        """Send what was saved here and the station does not have yet; forget the
+        mark once the station's own copy is the same."""
+        gs = self._gs
+        if gs is None or not self.sync_calibration or not self._station_cal_fresh():
+            return
+        marks = calibration.pending_sync(self._cal.cfg)
+        done = [k for k, v in self._cal.sync.items() if v == calibration.CONFIRMED]
+        for k in done:
+            calibration.mark_sync(self._calibration_path, k, None, marks[k].get("saved_at_ms"))
+            (self._cal.cfg.get(calibration.SYNC_KEY) or {}).pop(k, None)
+            self._cal.sync.pop(k)
+            text = f"{'1000 kg' if k == 'ch1' else '50 kg'} calibration: the station has it (revision {gs.calibration_revision})"
+            self._log_event("info", "calibration_synced", text)
+            self.status.emit(text)
+        channels = {calibration.STATION_CHANNELS[k]:
+                    calibration.upload_channel(calibration.get_channel(self._cal.cfg, k))
+                    for k, v in self._cal.sync.items() if v == calibration.SEND}
+        if self._cal_refused is not None and self._cal_refused[0] != channels:
+            self._cal_refused = None
+        gs.queue_calibration(None if self._cal_refused else channels, gs.calibration_revision)
+
     def _reload_calibration(self) -> None:
         self._cal = Calibration.load(self._calibration_path, self._station_cal)
+        self._sync_calibration()
         ok = self._cal.loaded
         self.calibration_status.emit(ok, str(self._calibration_path))
         needs_zero = sensor_fault.pt_needs_zero(self._cal.iadc)
@@ -402,7 +464,13 @@ class RadioWorker(QtCore.QThread):
                                         "iadc": self._cal.iadc.valid, "pt_needs_zero": needs_zero,
                                         "sources": dict(self._cal.sources),
                                         "station_revision": self._cal.station_revision,
-                                        "station": self._station_cal})
+                                        "station": self._station_cal, "sync": dict(self._cal.sync),
+                                        "refused": self._cal_refused[1] if self._cal_refused else None,
+                                        # Calibrated here before, unknown to the station.
+                                        "offer": [k for k in calibration.SYNCED if self.sync_calibration
+                                                  and self._station_cal_fresh() and k not in self._cal.sync
+                                                  and calibration.station_channel(self._station_cal, k) is None
+                                                  and getattr(self._cal, k).valid]})
         if needs_zero:
             self.status.emit("PT calibration needs a zero at ambient (0 psi maps to 0 V)")
             self._log_event("warning", "pt_needs_zero", "PT calibration was never zeroed at ambient")
@@ -995,6 +1063,7 @@ class RadioWorker(QtCore.QThread):
                 on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
                 on_upload=lambda d: self._inbox.put(("gs_upload", d)),
                 on_calibration=lambda cal, url=cfg.url: self._inbox.put(("gs_calibration", cal, url)),
+                on_calibration_sent=lambda d, url=cfg.url: self._inbox.put(("gs_calibration_sent", d, url)),
                 on_status=lambda st: self._inbox.put(("gs_status",)), report=self._report)
         except (ValueError, OSError) as e:
             self.status.emit(f"Ground station not used: {e}")

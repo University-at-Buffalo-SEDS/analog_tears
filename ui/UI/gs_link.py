@@ -112,7 +112,7 @@ BACKOFF_MAX_MS = 4000.0
 # Station features (reply `features`) that allow the newer sample shape;
 # without them the client sends what every station accepts.
 FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts", "htfp_calibration",
-            "simulated_flag", "chip_temps", control.FEATURE)
+            "htfp_calibration_upload", "simulated_flag", "chip_temps", control.FEATURE)
 # A simulated board (sim mode, soak runs): every batch says "simulated": true
 # to a station listing SIMULATED_FEATURE, so its recordings can never pass for
 # a real test; the stream_id also starts with SIM_STREAM_PREFIX for any station.
@@ -130,6 +130,9 @@ CHIP_TEMP_RANGE = (-40.0, 125.0)
 # HTFP_CAL_REVISION_KEY names its revision; a new one is fetched from here.
 HTFP_CAL_ROUTE = "/api/ingest/live/HTFP/calibration"
 HTFP_CAL_REVISION_KEY = "htfp_calibration_revision"
+# A calibration made on the HTFP is sent to the same route.
+HTFP_CAL_UPLOAD_FEATURE = "htfp_calibration_upload"
+FIRE_WINDOW_MS = 20_000.0        # no calibration is sent in the countdown and this long after T0
 HTFP_CAL_RETRY_MS = 5000.0           # show "station nulled: …" this long after a reply reported it
 
 log = logging.getLogger("htfp.gs")
@@ -466,6 +469,7 @@ class GsClient(threading.Thread):
                  on_upload: Callable[[dict], None] = lambda d: None,
                  on_status: Callable[[dict], None] = lambda st: None,
                  on_calibration: Callable[[dict], None] = lambda cal: None,
+                 on_calibration_sent: Callable[[dict], None] = lambda d: None,
                  stream_id: Optional[str] = None, http: Optional[_Http] = None,
                  tls: Optional[TlsOptions] = None,
                  host_ms: Callable[[], float] = lambda: time.time() * 1000.0,
@@ -488,6 +492,10 @@ class GsClient(threading.Thread):
         self._on_clock = on_clock
         self._on_upload = on_upload
         self._on_calibration = on_calibration
+        self._on_calibration_sent = on_calibration_sent
+        self._cal_upload: Optional[tuple[dict, int]] = None      # (channels, the revision they replace)
+        self._cal_upload_ms = 0.0
+        self._fire_window = False
         # The station's HTFP calibration: the revision last fetched (None:
         # none yet) and when a failed fetch may be retried (host ms).
         self.calibration_revision: Optional[int] = None
@@ -574,6 +582,52 @@ class GsClient(threading.Thread):
                         self.totals["dropped"] += 1  # the deque drops the oldest
                     self._live.append(s)
                     self._last_queued_ms = s.utc_ms
+
+    def queue_calibration(self, channels: Optional[dict], base_revision: int = 0) -> None:
+        """Send these channels once, if the station's calibration is still
+        base_revision then. None: nothing to send."""
+        with self._lock:
+            new = None if not channels else (channels, int(base_revision))
+            if new != self._cal_upload:
+                self._cal_upload, self._cal_upload_ms = new, 0.0
+
+    def _send_calibration(self, reply: dict) -> None:
+        with self._lock:
+            job = self._cal_upload
+        if job is None or HTFP_CAL_UPLOAD_FEATURE not in (self.features or ()) or self._host_ms() < self._cal_upload_ms:
+            return
+        channels, base = job
+        if not (reply.get(HTFP_CAL_REVISION_KEY) == base == self.calibration_revision):
+            return                          # changed at the station: it is fetched and compared first
+        if self._fire_window or self.control.view().in_use:
+            return
+        self._cal_upload_ms = self._host_ms() + HTFP_CAL_RETRY_MS
+        try:
+            status, data, _ = self._http.request(
+                "POST", HTFP_CAL_ROUTE, self._upload_token,
+                json.dumps({"channels": channels, "base_revision": base}).encode(), "application/json",
+                timeout=self._quick_timeout())
+        except OSError as e:
+            # Whether it arrived shows in the next revision.
+            log.warning("sending the calibration: %s", tls_error_label(e) or type(e).__name__)
+            return
+        try:
+            d = json.loads(data.decode("utf-8")) if data else {}
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        final = status == 200 or status in (400, 422)
+        if final:
+            with self._lock:
+                if self._cal_upload == job:
+                    self._cal_upload = None
+        log.info("calibration %s sent on r%s: HTTP %s %s", sorted(channels), base, status,
+                 d.get("revision") if status == 200 else d.get("message") or d.get("code") or "")
+        self._on_calibration_sent({"ok": status == 200, "final": final, "channels": channels,
+                                   "revision": d.get("revision"),
+                                   "message": d.get("message") or d.get("code") or f"HTTP {status}"})
+        if status == 200:
+            self._follow_calibration({HTFP_CAL_REVISION_KEY: d.get("revision")})     # the station's own copy
 
     def queue_upload(self, path: Path) -> None:
         with self._lock:
@@ -780,8 +834,9 @@ class GsClient(threading.Thread):
             self.clock.add(t_send, t_recv, reply["server_utc_ms"])
         if "launch_clock" in reply:
             now_net = self.clock.now_ms() or t_recv
-            self._on_clock(t0_from_clock(reply.get("launch_clock") or {}, now_net, reply.get("t0_utc_ms")),
-                           {"ok": True})
+            clk = t0_from_clock(reply.get("launch_clock") or {}, now_net, reply.get("t0_utc_ms"))
+            self._fire_window = clk.kind != "idle" and (clk.t0_net_ms is None or now_net - clk.t0_net_ms < FIRE_WINDOW_MS)
+            self._on_clock(clk, {"ok": True})
         if reply.get("tank_pressure_source") is not None:
             self.tank_pressure_source = reply["tank_pressure_source"]
         last = reply.get("last_accepted_utc_ms")
@@ -802,6 +857,7 @@ class GsClient(threading.Thread):
             for f in nulled_fields(reply):
                 self._nulled[f] = t_recv
             self._set_status(True, ("streaming" if recent else self._connected_label()) + self._nulled_note(t_recv))
+            self._send_calibration(reply)
         elif status == 409 and code == "clock_skew":
             # Our clock is off: drop what was sent with it, resync from this reply.
             with self._lock:

@@ -28,6 +28,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -427,6 +428,94 @@ def station_channel(station: Optional[dict], key: str) -> Optional[dict]:
     return ch if ChannelEval(ch).valid else None
 
 
+# --- one calibration on both sides ------------------------------------------
+# A load cell channel saved here is kept in the file under SYNC_KEY until the
+# station has it too: {key: {"base": the station's channel the edit started
+# from (None: none), "base_revision", "saved_at_ms"}}. The PT is not in it: its
+# local points are not applied here either (StationPtEval), it is calibrated
+# at the station.
+SYNC_KEY = "pending_sync"
+SYNCED = ("ch1", "ch0")
+SEND, CONFIRMED, CONFLICT = "send", "confirmed", "conflict"
+_FILE_LOCK = threading.RLock()      # the window saves, the worker marks as synced
+
+
+def same_channel(a: Optional[dict], b: Optional[dict]) -> bool:
+    """The same zero, points and curve. The station keeps single precision."""
+    if a is None or b is None:
+        return a is None and b is None
+    near = lambda x, y, floor: abs(x - y) <= 1e-6 * max(abs(x), abs(y)) + floor  # noqa: E731
+    za, zb = a.get("zero_raw"), b.get("zero_raw")
+    if (za is None) != (zb is None) or (za is not None and not near(za, zb, 1e-12)):
+        return False
+    pa, pb = a.get("points") or [], b.get("points") or []
+    if len(pa) != len(pb) or not all(near(p["raw"], q["raw"], 1e-12) and near(p["expected"], q["expected"], 1e-9)
+                                     for p, q in zip(pa, pb)):
+        return False
+    ea, eb = ChannelEval(a), ChannelEval(b)
+    if ea.valid != eb.valid:
+        return False
+    if not ea.valid:
+        return True
+    raws = [p["raw"] for p in pa] + [za or 0.0, (za or 0.0) + 1e-3, (za or 0.0) + 5e-3]
+    return all(abs(ea(r) - eb(r)) <= 1e-3 + 1e-5 * abs(ea(r)) for r in raws)
+
+
+def pending_sync(cfg: Optional[dict]) -> dict:
+    d = (cfg or {}).get(SYNC_KEY)
+    return {k: v for k, v in d.items() if k in SYNCED and isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def sync_state(cfg: Optional[dict], station: Optional[dict]) -> dict:
+    """What each channel saved here still needs: SEND (the station has not
+    changed it since), CONFIRMED (the station has the same) or CONFLICT
+    (changed on both sides: the operator chooses)."""
+    out = {}
+    for key, entry in pending_sync(cfg).items():
+        here = get_channel(cfg, key)
+        if not ChannelEval(here).valid:
+            continue
+        there = station_channel(station, key)
+        base = _clean_channel(entry["base"]) if isinstance(entry.get("base"), dict) else None
+        out[key] = (CONFIRMED if same_channel(here, there) else SEND if same_channel(base, there) else CONFLICT)
+    return out
+
+
+def upload_channel(ch: dict) -> dict:
+    """The channel as the station's upload takes it."""
+    out = {k: copy.deepcopy(ch.get(k)) for k in ("linear", "zero_raw")}
+    out["points"] = [{"expected": p["expected"], "raw": p["raw"]} for p in ch.get("points") or []]
+    if ch.get("fit"):
+        out["fit"] = copy.deepcopy(ch["fit"])
+    return out
+
+
+def mark_sync(path: str | Path, key: str, entry: Optional[dict], saved_at_ms: Optional[int] = None) -> bool:
+    """Set (entry) or clear (None) a channel's mark. With saved_at_ms only if
+    that save is still the newest. The calibration and its revision stay."""
+    with _FILE_LOCK:
+        path = Path(path)
+        if not path.exists():
+            return False
+        cfg = migrate(json.loads(path.read_text()))
+        marks = pending_sync(cfg)
+        if saved_at_ms is not None and (marks.get(key) or {}).get("saved_at_ms") != saved_at_ms:
+            return False
+        if entry is None:
+            marks.pop(key, None)
+        else:
+            marks[key] = entry
+        cfg[SYNC_KEY] = marks
+        _atomic_write(path, json.dumps(cfg, indent=2) + "\n")
+        return True
+
+
+def sync_entry(station: Optional[dict], key: str) -> dict:
+    """The mark of an edit that started from this station calibration."""
+    return {"base": station_channel(station, key), "base_revision": (station or {}).get("revision"),
+            "saved_at_ms": time.time_ns() // 1_000_000}
+
+
 def station_changes(old: Optional[dict], new: Optional[dict]) -> list[str]:
     """What a new station calibration changes, per HTFP channel, for the log:
     "1000 kg re-zeroed (zero_raw a -> b)", "PT fit changed", "50 kg now
@@ -458,12 +547,15 @@ class Calibration:
     station: the ground station's HTFP calibration ({"revision", "channels"}),
     or None. A channel the station calibrates uses the station's; the others
     use the local file (the PT: the station's fixed PX309 line, StationPtEval).
-    sources[key] says which: "station" or "local"."""
+    sources[key] says which: "station" or "local". A load cell saved here and
+    still on its way to the station uses the local one (sync: sync_state)."""
 
     def __init__(self, cfg: Optional[dict], station: Optional[dict] = None) -> None:
         self.cfg = cfg
         self.station = station
-        st = {k: station_channel(station, k) for k in STATION_CHANNELS}
+        self.sync = sync_state(cfg, station)
+        sending = {k for k, v in self.sync.items() if v == SEND}
+        st = {k: None if k in sending else station_channel(station, k) for k in STATION_CHANNELS}
         self.ch1 = ChannelEval(st["ch1"] or get_channel(cfg, "ch1"))
         self.ch0 = ChannelEval(st["ch0"] or get_channel(cfg, "ch0"))
         # The file's PT points are kept (iadc_file) but not applied.
@@ -473,7 +565,7 @@ class Calibration:
         rev = (station or {}).get("revision")
         # The station revision these values follow (None: none from the station).
         self.station_revision: Optional[int] = (
-            int(rev) if any(st.values()) and isinstance(rev, int) and not isinstance(rev, bool) else None)
+            int(rev) if any(st.values()) and not sending and isinstance(rev, int) and not isinstance(rev, bool) else None)
 
     @classmethod
     def load(cls, path: str | Path, station: Optional[dict] = None) -> "Calibration":
@@ -1007,7 +1099,15 @@ def backup_dir(path: Path) -> Path:
     return Path(path).parent / "calibration_backups"
 
 
-def save_channel(path: str | Path, edited: dict, key: str, base_revision: int) -> dict:
+def save_channel(path: str | Path, edited: dict, key: str, base_revision: int,
+                 station: Optional[dict] = None) -> dict:
+    """_save_channel, and mark a load cell for the station: the edit started
+    from `station` (its calibration then, None: none known)."""
+    with _FILE_LOCK:
+        return _save_channel(path, edited, key, base_revision, station)
+
+
+def _save_channel(path: str | Path, edited: dict, key: str, base_revision: int, station: Optional[dict]) -> dict:
     """Write only `key` from `edited` into the file at `path`. Refuses when the
     file's revision is not `base_revision` (someone saved since it was loaded).
     Backs the old file up to calibration_backups/ and returns the saved data."""
@@ -1028,6 +1128,15 @@ def save_channel(path: str | Path, edited: dict, key: str, base_revision: int) -
     bad = railed_entries(result, key)
     if bad:
         raise ValueError("Points at the ADC rail cannot be saved: " + "; ".join(bad))
+    if key in SYNCED:
+        marks = pending_sync(result)
+        old = marks.pop(key, None)
+        if ChannelEval(get_channel(result, key)).valid:
+            marks[key] = sync_entry(station, key)
+            if old is not None and sync_state(current, station).get(key) == SEND:
+                # The station never got the last save: still the same start.
+                marks[key].update(base=old.get("base"), base_revision=old.get("base_revision"))
+        result[SYNC_KEY] = marks
     result["version"] = CALIBRATION_VERSION
     result["revision"] = int(base_revision) + 1
     sync_legacy(result)

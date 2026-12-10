@@ -260,6 +260,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         # for): such a channel is shown read-only, zeroed and calibrated at
         # the station, never here (no local tare on top of the station's).
         self.station: Optional[dict] = None
+        # The station calibration each load cell's shown values started from.
+        self.station_base: dict[str, Optional[dict]] = {}
         self.in_use = False              # the station depends on this HTFP now: all read-only
         self._build()
         self._load(initial=True)
@@ -282,11 +284,31 @@ class CalibrationWindow(QtWidgets.QWidget):
 
     @property
     def station_owned(self) -> bool:
-        return self.station_channel() is not None
+        """Calibrated only at the station. A load cell can be calibrated on both
+        sides (calibration.SYNCED)."""
+        return self.key not in C.SYNCED and self.station_channel() is not None
+
+    def _take_station(self) -> None:
+        """Show the station's load cell channels, except one being edited here or
+        saved here and still on its way there."""
+        states = C.sync_state(self.cfg, self.station)
+        for key in C.SYNCED:
+            if key in self.dirty_channels or (self.capture_busy and self._capture_key == key):
+                continue
+            self.station_base[key] = self.station
+            there = C.station_channel(self.station, key)
+            if states.get(key) != C.SEND:
+                (self.cfg.get(C.SYNC_KEY) or {}).pop(key, None)
+            if there is not None and states.get(key) != C.SEND:
+                self.cfg.setdefault("extra_channels", {})[key] = there
 
     def set_station(self, station: Optional[dict]) -> None:
-        """The station calibration changed (or went away): refresh, and
-        abort a capture on a channel the station now owns."""
+        """The station calibration changed (or went away): show it, and
+        abort a capture on a channel only the station calibrates."""
+        if station is None and self.station is not None and not self.dirty:
+            self.station = None
+            self._load()
+            return
         self.station = station
         if self.capture_busy and self.station_owned:
             self.abort_capture("the ground station now owns this channel's calibration")
@@ -641,6 +663,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.cfg = current
         self.base_revision = int(current.get("revision", 0))
         self.dirty_channels = set()
+        self.station_base = {}
         draft = C.load_draft(self.path) if initial else None
         if draft is not None:
             self.cfg = draft["calibration"]
@@ -648,6 +671,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             self.fit_mode = draft.get("fit_mode", "best")
             self.preserve = bool(draft.get("preserve", False))
             self.base_revision = int(draft.get("base_revision", self.base_revision))
+            self.station_base = dict(draft.get("station_base") or {})
             self.set_status(f"Restored an unsaved draft from {draft.get('saved_at', 'earlier')}. Save or Discard it.",
                             "warn")
         elif not initial or not self.status.text():
@@ -665,7 +689,9 @@ class CalibrationWindow(QtWidgets.QWidget):
         try:
             C.save_draft(self.path, {"calibration": self.cfg, "channel": self.key, "fit_mode": self.fit_mode,
                                      "preserve": self.preserve, "base_revision": self.base_revision,
-                                     "dirty_channels": sorted(self.dirty_channels)})
+                                     "dirty_channels": sorted(self.dirty_channels),
+                                     "station_base": {k: self.station_base.get(k) for k in self.dirty_channels
+                                                      if k in C.SYNCED}})
         except Exception as e:
             self.set_status(f"Draft autosave failed: {e}", "warn")
         self._refresh()
@@ -676,7 +702,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             return
         key = self.key
         try:
-            saved = C.save_channel(self.path, self.cfg, key, self.base_revision)
+            saved = C.save_channel(self.path, self.cfg, key, self.base_revision, self.station_base.get(key))
         except C.StaleCalibration as e:
             self.set_status(str(e), "danger")
             return
@@ -695,14 +721,17 @@ class CalibrationWindow(QtWidgets.QWidget):
         else:
             C.clear_draft(self.path)
         self.set_status(f"Saved {self.sensor.label} to {self.path.name} (revision {self.base_revision}); backup in "
-                        f"calibration_backups/.", "ok")
+                        f"calibration_backups/." + (" It is sent to the ground station when connected."
+                                                     if key in C.SYNCED else ""), "ok")
         self._refresh()
         self.saved.emit()
 
     def _mark_dirty_keep(self) -> None:
         C.save_draft(self.path, {"calibration": self.cfg, "channel": self.key, "fit_mode": self.fit_mode,
                                  "preserve": self.preserve, "base_revision": self.base_revision,
-                                 "dirty_channels": sorted(self.dirty_channels)})
+                                 "dirty_channels": sorted(self.dirty_channels),
+                                     "station_base": {k: self.station_base.get(k) for k in self.dirty_channels
+                                                      if k in C.SYNCED}})
 
     def _discard(self) -> None:
         if not self.dirty:
@@ -1019,6 +1048,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         ch = C.get_channel(self.cfg, self.key)
         self.m_live.set(self.unit.fmt(live), None if live is not None else "muted")
         st = self.station_channel()
+        if st is not None and self.key in C.SYNCED and not C.same_channel(st, ch):
+            st = None                        # edited or saved here, not the station's yet
         if st is not None:
             # What the HTFP applies: the station's channel (the PT on connector volts).
             raw = None if live is None else (C.pt_volts(live) if self.key == "iadc" else live)
@@ -1049,6 +1080,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             chip.setChecked(i == step)
 
     def _refresh(self) -> None:
+        self._take_station()
         s = self.sensor
         ch = C.get_channel(self.cfg, self.key)
         self.file_lbl.setText(f"{self.path.name} · {self.path.parent.name}/")
@@ -1085,9 +1117,12 @@ class CalibrationWindow(QtWidgets.QWidget):
             w.setEnabled(not busy and not owned and not self.in_use)
         self.new_seq_btn.setEnabled(not busy and not owned and not self.in_use)
         rev = (self.station or {}).get("revision")
-        self.station_lbl.setVisible(owned or self.in_use)
+        shared = self.key in C.SYNCED and self.station_channel() is not None
+        self.station_lbl.setVisible(owned or shared or self.in_use)
         self.station_lbl.setText(
             IN_USE_TEXT if self.in_use else
+            f"The station has a calibration for this cell (revision {rev}). What you save here goes to the station too."
+            if shared else
             f"The ground station owns this channel's calibration (revision {rev}): zero and calibrate it "
             "at the station (its Re-zero moves only the zero). The station's calibration is what the HTFP "
             "uses; the local entries below are kept in the file but not applied, and are read-only here."

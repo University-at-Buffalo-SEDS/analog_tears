@@ -157,24 +157,26 @@ class CalibrationWindowDefersToTheStation(unittest.TestCase):
         win = CG.CalibrationWindow(path)
         self.addCleanup(win.deleteLater)
         win.set_station(STATION)                         # owns ch1 (1000 kg) and the PT, not ch0
-        win._select_sensor(C.SENSOR_BY_CHANNEL["ch1"])
+        win._select_sensor(C.SENSOR_BY_CHANNEL["iadc"])  # the PT is calibrated only at the station
         self.assertTrue(win.station_owned)
-        self.assertFalse(win.station_lbl.isHidden())
         self.assertIn("revision 12", win.station_lbl.text())
         for b in (win.capture_zero_btn, win.remove_zero_btn, win.new_seq_btn, win.add_point_btn, win.reset_btn):
             self.assertFalse(b.isEnabled(), b.text())
         self.assertTrue(win.pt_zero_btn.isHidden())
+        win._select_sensor(C.SENSOR_BY_CHANNEL["ch1"])   # a load cell: shown, and editable here too
+        self.assertFalse(win.station_owned)
+        self.assertIn("goes to the station too", win.station_lbl.text())
+        self.assertTrue(win.capture_zero_btn.isEnabled())
+        self.assertEqual(C.get_channel(win.cfg, "ch1")["linear"]["m"], 1000.0)
         win._live["ch1"].extend([0.002] * 5)
         win._refresh_live()
         self.assertEqual(win.m_cal.title.text(), "CALIBRATED (STATION)")
         self.assertIn(f"{1000.0 * 0.002:.3f} kg", win.m_cal.value.text())
-        win._select_sensor(C.SENSOR_BY_CHANNEL["ch0"])   # not owned: the local zero works
-        self.assertFalse(win.station_owned)
+        win._select_sensor(C.SENSOR_BY_CHANNEL["ch0"])   # the station has none
         self.assertTrue(win.station_lbl.isHidden())
         self.assertTrue(win.capture_zero_btn.isEnabled())
-        win._select_sensor(C.SENSOR_BY_CHANNEL["ch1"])
-        win.set_station(None)                            # the station let it go: local again
-        self.assertTrue(win.capture_zero_btn.isEnabled())
+        win.set_station(None)                            # another station or none: the file again
+        self.assertNotEqual(C.get_channel(win.cfg, "ch1")["linear"]["m"], 1000.0)
         self.app.processEvents()
 
 

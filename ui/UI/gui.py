@@ -617,6 +617,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calib_channels_lbl.setToolTip("Channels the loaded calibration file covers; each load cell is "
                                            "calibrated and tared on its own in the calibration window")
         lay.addWidget(self.calib_channels_lbl)
+        # One row per load cell that needs a choice (calibration.sync_state).
+        self.sync_rows = {}
+        for key, name in (("ch1", "1000 kg"), ("ch0", "50 kg")):
+            box = QtWidgets.QWidget()
+            bl = QtWidgets.QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            text = label("", notice="warn")
+            text.setWordWrap(True)
+            bl.addWidget(text)
+            br = QtWidgets.QHBoxLayout()
+            mine = button("Use this app's", "accent")
+            theirs = button("Use the station's")
+            mine.clicked.connect(lambda _=False, k=key: self._choose_calibration(k, "htfp"))
+            theirs.clicked.connect(lambda _=False, k=key: self._choose_calibration(k, "station"))
+            br.addWidget(mine)
+            br.addWidget(theirs)
+            bl.addLayout(br)
+            box.hide()
+            lay.addWidget(box)
+            self.sync_rows[key] = (box, text, mine, theirs, name)
         self.pt_zero_warn_lbl = label("", notice="warn")
         self.pt_zero_warn_lbl.setText(
             "PT needs a zero at ambient: its calibration reads 0 psi at 0 V, but a 0.5-4.5 V PT reads "
@@ -1053,21 +1073,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self._cal_window.set_station(valid.get("station"))
         names = (("ch1", "1000 kg"), ("ch0", "50 kg"), ("iadc", "PT"))
         sources = valid.get("sources") or {}
+        sync = valid.get("sync") or {}
         rev = valid.get("station_revision")
 
         def state(k: str) -> str:
             if not valid.get(k):
                 return "none"
-            return f"station r{rev}" if sources.get(k) == "station" else "calibrated"
+            if sync.get(k) == "send":
+                return "refused by the station" if valid.get("refused") else "saved here, goes to the station"
+            st_rev = (valid.get("station") or {}).get("revision")
+            return f"station r{rev or st_rev}" if sources.get(k) == "station" else "calibrated"
 
         self.calib_channels_lbl.setText(" · ".join(f"{n}: {state(k)}" for k, n in names))
         self.calib_channels_lbl.setToolTip(
-            "station rN: the ground station's calibration (it owns the HTFP's), revision N; "
-            "local edits to that channel are not applied while the station has one")
+            "station rN: the same calibration as the ground station, revision N. A load cell calibrated "
+            "here is sent to the station, one calibrated there comes here, both without a restart.")
+        for k, (box, text, mine, theirs, name) in self.sync_rows.items():
+            conflict, offer = sync.get(k) == "conflict", k in (valid.get("offer") or ())
+            box.setVisible(conflict or offer)
+            theirs.setVisible(conflict)
+            mine.setText("Use this app's" if conflict else "Send to the station")
+            text.setText(f"{name}: calibrated here and at the station since they last matched. "
+                         "The station's is used until you choose." if conflict else
+                         f"{name}: the station has no calibration for it. This app has one.")
+        if valid.get("refused"):
+            self.calib_status_lbl.setText(f"The station refused the calibration: {valid['refused']}")
         self._pt_needs_zero = bool(valid.get("pt_needs_zero"))
         self.pt_zero_warn_lbl.setVisible(self._pt_needs_zero)
         self.set_kg50_absent(not valid.get("ch0"))
         self._redraw()
+
+    def _choose_calibration(self, key: str, use: str) -> None:
+        self.refresh_control()
+        if self._control.in_use:
+            self.calib_status_lbl.setText("The station is using this HTFP: choose when it is done")
+            return
+        if self.worker is not None:
+            self.worker.resolve_calibration(key, use)
 
     def _refresh_ages(self) -> None:
         if self._status is not None and self._last_status_mono is not None:

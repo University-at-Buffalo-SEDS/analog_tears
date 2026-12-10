@@ -4,6 +4,7 @@ external-board-sd-format.md; fixtures copied to tests/fixtures/gs/)."""
 import csv
 import http.server
 import json
+import struct
 import math
 import sys
 import tempfile
@@ -161,6 +162,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     **({"features": gs.features} if gs.features is not None else {}),
                                     **({"limits": gs.limits} if gs.limits is not None else {}),
                                     **getattr(gs, "extra_reply", {})})
+        if self.path == G.HTFP_CAL_ROUTE:
+            req = json.loads(body)
+            gs.cal_posts = getattr(gs, "cal_posts", []) + [req]
+            if getattr(gs, "cal_post_reply", None):
+                return self._send(*gs.cal_post_reply)
+            f32 = lambda v: (struct.unpack("<f", struct.pack("<f", v))[0] if isinstance(v, float) else  # noqa: E731
+                             {k: f32(x) for k, x in v.items()} if isinstance(v, dict) else
+                             [f32(x) for x in v] if isinstance(v, list) else v)
+            cal = gs.htfp_cal or {"revision": 0, "channels": {}}
+            gs.htfp_cal = {"revision": cal["revision"] + 1, "channels": {**cal["channels"], **f32(req["channels"])}}
+            gs.extra_reply[G.HTFP_CAL_REVISION_KEY] = gs.htfp_cal["revision"]
+            return self._send(200, {"revision": gs.htfp_cal["revision"]})
         if self.path.startswith("/api/board_sd/uploads?filename="):
             assert self.headers.get("Content-Type") == "text/csv"
             gs.uploads.append((self.path.split("=", 1)[1], body))
