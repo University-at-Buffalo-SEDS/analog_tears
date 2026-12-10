@@ -59,6 +59,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import ssl
 import threading
 import time
@@ -67,6 +68,8 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+import control
 
 SCHEMA = "gs26.htfp-live.v1"
 BATCH_PERIOD_S = 0.15
@@ -87,6 +90,11 @@ STREAMING_HOLD_MS = 2000.0        # "streaming" while a batch with samples went 
 SETTLE_S = 20.0                  # rows count as network time this long after the clock first synced
 STREAM_CONFLICT_RETRY_MS = 2000.0
 NULLED_HOLD_MS = 3000.0
+# While the station has chosen this HTFP for control (control.py) it pauses a
+# fill when the newest sample is 2 s old: every wait is short.
+CONTROL_HTTP_TIMEOUT_S = 1.0
+CONTROL_RETRY_MS = 250.0         # calibration fetch
+CONTROL_BACKOFF_MAX_MS = 500.0   # 429 / 503
 # Pacing. The station takes at most 20 batches and 2500 samples per second
 # (429 rate_limited) and answers 503 busy while its recorder is loaded. The
 # client stays under that with margin: samples through a token bucket of
@@ -104,7 +112,7 @@ BACKOFF_MAX_MS = 4000.0
 # Station features (reply `features`) that allow the newer sample shape;
 # without them the client sends what every station accepts.
 FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts", "htfp_calibration",
-            "simulated_flag", "chip_temps")
+            "simulated_flag", "chip_temps", control.FEATURE)
 # A simulated board (sim mode, soak runs): every batch says "simulated": true
 # to a station listing SIMULATED_FEATURE, so its recordings can never pass for
 # a real test; the stream_id also starts with SIM_STREAM_PREFIX for any station.
@@ -174,11 +182,20 @@ class NetworkClock:
         self.host_ms = host_ms
         self._samples: deque[tuple[float, float]] = deque(maxlen=CLOCK_SAMPLES)  # (rtt, offset)
         self.valid_since_host_ms: Optional[float] = None
+        self._relearn = False
+
+    def relearn(self) -> None:
+        """Forget the stored round trips as soon as a new one is there; until
+        then the old offset stays in use."""
+        self._relearn = True
 
     def add(self, t_send_host_ms: float, t_recv_host_ms: float, server_ms: float) -> None:
         rtt = t_recv_host_ms - t_send_host_ms
         if rtt < 0 or rtt > CLOCK_MAX_RTT_MS:
             return
+        if self._relearn:
+            self._samples.clear()
+            self._relearn = False
         self._samples.append((rtt, server_ms - (t_send_host_ms + t_recv_host_ms) / 2.0))
         if self.valid_since_host_ms is None:
             self.valid_since_host_ms = t_recv_host_ms
@@ -192,6 +209,11 @@ class NetworkClock:
         if not self._samples:
             return None
         return min(self._samples)[1]
+
+    @property
+    def round_trip_ms(self) -> Optional[float]:
+        """Round trip of the reply the offset comes from."""
+        return min(self._samples)[0] if self._samples else None
 
     def now_ms(self) -> Optional[float]:
         off = self.offset_ms
@@ -346,6 +368,8 @@ class _Http:
                                                             timeout=timeout or self._timeout)
             try:
                 self._conn.timeout = timeout or self._timeout
+                if self._conn.sock is not None:     # a kept connection has its own
+                    self._conn.sock.settimeout(self._conn.timeout)
                 self._conn.request(method, self._prefix + path, body=body, headers=headers)
                 if isinstance(self._conn, _HttpsConnection):
                     self.peer_sha256 = self._conn.peer_sha256
@@ -355,9 +379,11 @@ class _Http:
             except ssl.SSLCertVerificationError:
                 self.close()        # a certificate does not get better on a retry
                 raise
-            except (http.client.HTTPException, OSError):
+            except (http.client.HTTPException, OSError) as e:
                 self.close()
-                if attempt:
+                # A dropped kept-alive connection is worth one more try; a
+                # station that did not answer in time is not.
+                if attempt or (timeout is not None and isinstance(e, TimeoutError)):
                     raise
         raise OSError("unreachable")
 
@@ -404,6 +430,7 @@ class LiveSample:
     cal_revision: Optional[int] = None   # station calibration revision used (None: local)
     mcu_temp_c: Optional[float] = None   # chip temperatures of the newest STATUS before it
     adc_temp_c: Optional[float] = None
+    recv_mono: Optional[float] = None    # monotonic time it came from the board
 
     def absent(self) -> tuple[bool, bool, bool]:
         """(kg50_absent, kg1000_absent, pressure_absent)"""
@@ -442,10 +469,17 @@ class GsClient(threading.Thread):
                  stream_id: Optional[str] = None, http: Optional[_Http] = None,
                  tls: Optional[TlsOptions] = None,
                  host_ms: Callable[[], float] = lambda: time.time() * 1000.0,
-                 sleep: Optional[Callable[[float], None]] = None) -> None:
+                 sleep: Optional[Callable[[float], None]] = None,
+                 report: Optional[control.ControlReport] = None) -> None:
         super().__init__(daemon=True, name="gs-client")
         self._http = http or _Http(base_url, tls=tls)
         self.tls = self._http.tls
+        self._base_url = base_url
+        # The HTFP in place of the DAQ (control.py): what this HTFP reports and
+        # what the station answers.
+        self.report = report
+        self.control = control.StationControl()
+        self._uploader: Optional[threading.Thread] = None
         if self.tls.insecure and base_url.lower().startswith("https:"):
             log.warning("GS link to %s: the station's TLS certificate is NOT checked (insecure)", base_url)
         self._on_status = on_status
@@ -482,7 +516,7 @@ class GsClient(threading.Thread):
         self._tokens_ms: Optional[float] = None
         self._backoff_ms = 0.0
         self.simulated = False           # set before start() for a simulated board
-        self.stream_id = stream_id or f"htfp-{int(host_ms())}"
+        self.stream_id = stream_id or f"htfp-{int(host_ms())}-{secrets.token_hex(4)}"
         self._seq = 0
         self._uploads: deque[tuple[Path, float]] = deque()  # (path, not before host ms)
         self.status: dict = {"ok": False, "label": "connecting"}
@@ -547,6 +581,9 @@ class GsClient(threading.Thread):
 
     # -- thread ------------------------------------------------------------
     def run(self) -> None:
+        if self._upload_token:
+            self._uploader = threading.Thread(target=self._upload_loop, daemon=True, name="gs-uploads")
+            self._uploader.start()
         while not self._stop.is_set():
             started = time.monotonic()
             try:
@@ -566,7 +603,8 @@ class GsClient(threading.Thread):
             self._poll_view()
         else:
             self._set_status(False, "no token")
-        self._do_uploads()
+        if self._uploader is None:
+            self._do_uploads()
 
     def _set_status(self, ok: bool, label: str) -> None:
         new = {"ok": ok, "label": label}
@@ -592,9 +630,9 @@ class GsClient(threading.Thread):
         return "connected; streaming starts when the board's time agrees with the station"
 
     def _timed(self, method: str, path: str, token: Optional[str], body: Optional[bytes] = None,
-               content_type: Optional[str] = None):
+               content_type: Optional[str] = None, timeout: Optional[float] = None):
         t0 = self._host_ms()
-        status, data, headers = self._http.request(method, path, token, body, content_type)
+        status, data, headers = self._http.request(method, path, token, body, content_type, timeout)
         return status, data, headers, t0, self._host_ms()
 
     def _sendable(self, s: LiveSample, feats: frozenset) -> bool:
@@ -649,6 +687,8 @@ class GsClient(threading.Thread):
         if wait < 0:
             self._backoff_ms = min(max(self._backoff_ms * 2.0, BACKOFF_MIN_MS), BACKOFF_MAX_MS)
             wait = self._backoff_ms
+        if self.control.selected:
+            wait = min(wait, CONTROL_BACKOFF_MAX_MS)
         self._next_live_ms = self._host_ms() + wait
 
     def _post_live(self) -> None:
@@ -699,6 +739,10 @@ class GsClient(threading.Thread):
                 v = getattr(batch[-1], k)
                 if _finite(v) and CHIP_TEMP_RANGE[0] <= v <= CHIP_TEMP_RANGE[1]:
                     body[k] = round(v, 1)
+        if control.FEATURE in feats and self.report is not None:
+            body["control"] = self.report.body(
+                offset_ms=self.clock.offset_ms, round_trip_ms=self.clock.round_trip_ms, echo=self.control.echo,
+                newest_received=batch[-1].recv_mono if batch else None)
         self._tokens -= len(batch)
         if self._pressure_role == "chamber":
             # Only when needed: stations before pressure_role refuse unknown
@@ -706,13 +750,16 @@ class GsClient(threading.Thread):
             body["pressure_role"] = "chamber"
         try:
             status, data, headers, t_send, t_recv = self._timed(
-                "POST", "/api/ingest/live/HTFP", self._upload_token, json.dumps(body).encode(), "application/json")
+                "POST", "/api/ingest/live/HTFP", self._upload_token, json.dumps(body).encode(), "application/json",
+                timeout=self._quick_timeout())
         except OSError as e:
             self.features = None          # re-learn them from the next reply
             self._unreachable(e)
             return
         if status in (401, 403):
-            self._set_status(False, "sign-in needed" if status == 401 else "no permission")
+            why = "sign-in needed" if status == 401 else "no permission"
+            self.control.reply({"message": why}, status)
+            self._set_status(False, why)
             return
         try:
             reply = json.loads(data.decode("utf-8")) if data else {}
@@ -720,10 +767,15 @@ class GsClient(threading.Thread):
             reply = {}
         if not isinstance(reply, dict):
             reply = {}
+        relearn = self.control.reply(reply, status)
         if status == 200:
             self._learn(reply)
             self._backoff_ms = 0.0
             self._follow_calibration(reply)
+        if relearn:
+            log.warning("the station reports this HTFP's clock (error %s ms): learning its time again",
+                        self.control.view().clock_error_ms)
+            self.clock.relearn()
         if isinstance(reply.get("server_utc_ms"), (int, float)):
             self.clock.add(t_send, t_recv, reply["server_utc_ms"])
         if "launch_clock" in reply:
@@ -830,7 +882,8 @@ class GsClient(threading.Thread):
         if self._host_ms() < self._cal_retry_ms:
             return
         try:
-            status, data, _ = self._http.request("GET", HTFP_CAL_ROUTE, self._upload_token)
+            status, data, _ = self._http.request("GET", HTFP_CAL_ROUTE, self._upload_token,
+                                                 timeout=self._quick_timeout())
             cal = json.loads(data.decode("utf-8")) if status == 200 else None
         except (OSError, ValueError) as e:
             log.warning("station HTFP calibration: %s", tls_error_label(e) or type(e).__name__)
@@ -839,7 +892,7 @@ class GsClient(threading.Thread):
         if not isinstance(cal, dict) or not isinstance(cal.get("channels"), dict):
             if status is not None:
                 log.warning("station HTFP calibration: HTTP %s", status)
-            self._cal_retry_ms = self._host_ms() + HTFP_CAL_RETRY_MS
+            self._cal_retry_ms = self._host_ms() + (CONTROL_RETRY_MS if self.control.selected else HTFP_CAL_RETRY_MS)
             return
         got = cal.get("revision")
         self.calibration_revision = got if isinstance(got, int) and not isinstance(got, bool) else (rev or 0)
@@ -892,7 +945,28 @@ class GsClient(threading.Thread):
         self._on_clock(t0_from_clock(msg, self.clock.now_ms() or t_recv), {"ok": True})
         self._set_status(True, "connected (view only)")
 
-    def _do_uploads(self) -> None:
+    def _quick_timeout(self) -> Optional[float]:
+        return CONTROL_HTTP_TIMEOUT_S if self.control.selected else None
+
+    def sync_clock_again(self) -> None:
+        """The operator's "Sync clock again"."""
+        self.clock.relearn()
+
+    def _upload_loop(self) -> None:
+        """Launch files on a connection of their own, and not while the station
+        depends on this HTFP: never in the way of a batch."""
+        http_ = _Http(self._base_url, tls=self.tls)
+        while not self._stop.wait(0.25):
+            if self.control.view().in_use:
+                continue
+            try:
+                self._do_uploads(http_)
+            except Exception:
+                log.exception("launch file upload")
+        http_.close()
+
+    def _do_uploads(self, http_: Optional[_Http] = None) -> None:
+        http_ = http_ or self._http
         if not self._upload_token:
             return
         with self._lock:
@@ -906,8 +980,8 @@ class GsClient(threading.Thread):
             return
         q = urllib.parse.urlencode({"filename": path.name})
         try:
-            status, data, headers = self._http.request("POST", f"/api/board_sd/uploads?{q}", self._upload_token,
-                                                       body, "text/csv", timeout=60.0)
+            status, data, headers = http_.request("POST", f"/api/board_sd/uploads?{q}", self._upload_token,
+                                                  body, "text/csv", timeout=60.0)
         except OSError as e:
             self._retry(path, 10.0, f"{tls_error_label(e) or 'unreachable (' + type(e).__name__ + ')'}; retrying")
             return

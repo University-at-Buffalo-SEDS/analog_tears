@@ -8,6 +8,7 @@ recording and launch files, and hands the GUI batched samples and status.
 """
 from __future__ import annotations
 
+import dataclasses
 import argparse
 import math
 import json
@@ -27,6 +28,7 @@ from PyQt6 import QtCore, QtWidgets
 import htfp_protocol as P
 import rfd_modem
 import calibration
+import control
 from calibration import Calibration, pt_volts
 import gs_link
 import gs_pairing
@@ -151,6 +153,10 @@ class RadioWorker(QtCore.QThread):
         self.gs_setup = gs_setup
         self._gs_t0_net_ms: Optional[float] = None
         self._gs_kind = "idle"
+        self._report = control.ControlReport()   # the HTFP in place of the DAQ
+        self._last_block_mono: Optional[float] = None
+        self._block_gap_s = 0.0
+        self._next_gap_log = 0.0
         self._gs: Optional[gs_link.GsClient] = None
         self._gs_cfg: Optional[gs_link.GsConfig] = None
         self._last_upload: Optional[dict] = None
@@ -518,6 +524,7 @@ class RadioWorker(QtCore.QThread):
                     if self._connect():
                         connected = True
                         self._connected_at = time.monotonic()
+                        self._report.firmware(None)
                         self.link_state.emit(True)
                         msg = "Simulated board" if self.radio.simulate else f"Connected {self._com_port}"
                         self.status.emit(msg)
@@ -555,6 +562,7 @@ class RadioWorker(QtCore.QThread):
                                 st = ev.value
                                 self._local_t0(st)
                                 self._state, self._outputs = st.state, st.outputs
+                                self._report.board_sync(self.decoder.time.age_ms)
                                 self._rows.mcu_temp_c, self._rows.adc_temp_c = st.mcu_temp_c, st.adc_temp_c
                                 self.launch.on_state(st.state)
                                 self._reconcile_tank_pt(st)
@@ -564,6 +572,7 @@ class RadioWorker(QtCore.QThread):
                             elif ev.kind == "hello":
                                 h = ev.value
                                 self._firmware = f"htfp-{h.fw_major}.{h.fw_minor}"
+                                self._report.firmware(f"{h.fw_major}.{h.fw_minor}")
                                 self._health.per_channel_errors = (h.fw_major, h.fw_minor) >= (2, 1)
                                 self.hello.emit(h)
                                 self._log_event("info", "hello", f"fw {ev.value.fw_major}.{ev.value.fw_minor}",
@@ -744,6 +753,22 @@ class RadioWorker(QtCore.QThread):
             self._gs.kg50_absent = ch0_absent
             self._gs.kg1000_absent = ch1_absent
             self._gs.pressure_absent = pt_absent
+        if self._last_block_mono is not None:
+            self._block_gap_s = max(self._block_gap_s, now - self._last_block_mono)
+        self._last_block_mono = now
+        if now >= self._next_gap_log:
+            if self._block_gap_s:
+                gs_link.log.info("radio: longest wait between two blocks %.0f ms in the last minute",
+                                 self._block_gap_s * 1000.0)
+            self._block_gap_s, self._next_gap_log = 0.0, now + 60.0
+        self._report.conversions({"kg1000" if s.channel == 1 else "kg50" for s in samples if s.channel in (0, 1)}
+                                 | ({"pt"} if any(s.iadc is not None for s in samples) else set()))
+        why = health.snapshot()
+        self._report.state(
+            calibrated={"kg1000": cal.ch1.valid, "kg50": cal.ch0.valid, "pt": cal.iadc.valid},
+            faults={control.CHANNEL_INPUT[c]: (control.FAULT_CODES.get(why[c]["reason"], "fault") if held else None)
+                    for c, held in (("ch0", ch0_fault), ("ch1", ch1_fault), ("pt", pt_fault))},
+            clock_state=self._time_check.state)
         live: list[gs_link.LiveSample] = []
         thrust = self._thrust
         nan = float("nan")
@@ -787,7 +812,8 @@ class RadioWorker(QtCore.QThread):
                     kg50_v=None if (ch0_fault or self._ch0_bad) else ch0_v,
                     pt_v=(None if s.iadc is None or pt_fault or pt_bad[i] or self._pt_role == "off"
                           else pt_volts(s.iadc)),
-                    cal_revision=cal.station_revision, mcu_temp_c=rows.mcu_temp_c, adc_temp_c=rows.adc_temp_c))
+                    cal_revision=cal.station_revision, mcu_temp_c=rows.mcu_temp_c, adc_temp_c=rows.adc_temp_c,
+                    recv_mono=now))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:
@@ -969,7 +995,7 @@ class RadioWorker(QtCore.QThread):
                 on_clock=lambda clock, st: self._inbox.put(("gs_clock", clock, st)),
                 on_upload=lambda d: self._inbox.put(("gs_upload", d)),
                 on_calibration=lambda cal, url=cfg.url: self._inbox.put(("gs_calibration", cal, url)),
-                on_status=lambda st: self._inbox.put(("gs_status",)))
+                on_status=lambda st: self._inbox.put(("gs_status",)), report=self._report)
         except (ValueError, OSError) as e:
             self.status.emit(f"Ground station not used: {e}")
             self._gs_cfg = None
@@ -1021,6 +1047,22 @@ class RadioWorker(QtCore.QThread):
                   tank_source=(self._gs.tank_pressure_source if self._gs is not None else None),
                   tls=(self._gs.tls.mode if self._gs is not None else None))
         self.gs_status.emit(st)
+
+    def control_view(self) -> control.ControlView:
+        """The station's state for the window. Asked for by the GUI thread, so
+        a radio that blocks this worker cannot freeze it."""
+        gs = self._gs
+        if gs is None:
+            return control.ControlView()
+        v = gs.control.view()
+        if v.clock_failed:
+            v = dataclasses.replace(v, clock_offset_ms=gs.clock.offset_ms, round_trip_ms=gs.clock.round_trip_ms)
+        return v
+
+    def sync_clock_again(self) -> None:
+        gs = self._gs
+        if gs is not None:
+            gs.sync_clock_again()
 
     def _local_t0(self, st) -> None:
         """Without a GS T0, the HTFP's own pilot-valve opening is T0 (the GS's
@@ -1162,7 +1204,13 @@ def main() -> None:
     sigint = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: sigint.set())
     pump = QtCore.QTimer()
-    pump.timeout.connect(lambda: app.quit() if sigint.is_set() else None)
+
+    def on_pump() -> None:
+        # Once per Ctrl+C: the window may ask first (the station uses this HTFP).
+        if sigint.is_set():
+            sigint.clear()
+            app.quit()
+    pump.timeout.connect(on_pump)
     pump.start(100)
 
     worker = RadioWorker(com_port=com_port, calibration_path=Path(args.calibration), baudrate=baud,

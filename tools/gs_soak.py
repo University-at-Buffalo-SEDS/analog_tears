@@ -29,7 +29,9 @@ Output (--out, default ui/UI/Data/soak/<stream_id>/):
                    queued (to the GS client as network time), accepted (acked
                    by the station: newer than the last acked and at or before
                    last_accepted_utc_ms of a 200 / 503 partial reply)
-  requests.jsonl   every live POST: time, status, code, samples, duration, accepted
+  requests.jsonl   every live POST: time, status, code, samples, duration, accepted,
+                   delay_ms (send time, as station time, minus the newest utc_ms)
+                   and the ages of the control object
   timeline.jsonl   faults, client status changes, time-check state, buffer
                    depth and totals every 10 s, calibration revisions
   report.json      totals, losses (seconds with queued > accepted), per-fault
@@ -196,7 +198,10 @@ class _FakeHandler(http.server.BaseHTTPRequestHandler):
             st.rows += len(acc)
         self._send(200, {"status": "ok", "accepted": len(acc), "duplicates": len(req["samples"]) - len(acc),
                          "last_accepted_utc_ms": st.last_ms, "server_utc_ms": time.time() * 1000,
-                         "features": ["kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts"],
+                         "features": ["kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts",
+                                      "control_source"],
+                         "control": {"token": f"{time.monotonic_ns():x}", "selected": True, "in_use": True,
+                                     "stage": "fill", "ready": True, "banner": "Soak test", "conditions": []},
                          "limits": {"batches_per_s": 20, "samples_per_s": 2500, "max_late_ms": 300000},
                          "launch_clock": {"kind": "idle", "anchor_timestamp_ms": None, "duration_ms": 10000}})
 
@@ -215,6 +220,7 @@ class Soak:
         self.queued: dict[int, int] = defaultdict(int)
         self.accepted: dict[int, int] = defaultdict(int)
         self.acked_ms = -1
+        self.delays: list[int] = []                             # ms, one per batch with samples
         self.events: list[dict] = []
         self.sent_fields: deque[set] = deque(maxlen=2000)       # field sets of recently sent samples
         self.sent_batches: deque[dict] = deque(maxlen=500)      # batch-level keys of recent sends
@@ -278,7 +284,7 @@ class Soak:
         req_log = open(self.out / "requests.jsonl", "a", encoding="utf-8")
 
         def request(method, path, token, body=None, content_type=None, timeout=None):
-            t0 = time.time()
+            t0, net0 = time.time(), gs.clock.now_ms()
             err, status, data, headers = None, None, b"", {}
             try:
                 status, data, headers = orig_req(method, path, token, body, content_type, timeout=timeout)
@@ -288,7 +294,7 @@ class Soak:
                 raise
             finally:
                 if path == "/api/ingest/live/HTFP" and method == "POST":
-                    self._account(t0, body, status, data, err, req_log)
+                    self._account(t0, body, status, data, err, req_log, net0)
         gs._http.request = request
 
         orig_status = gs._set_status
@@ -329,7 +335,7 @@ class Soak:
             return bytes(out)
         w.radio.read = read
 
-    def _account(self, t0, body, status, data, err, log) -> None:
+    def _account(self, t0, body, status, data, err, log, net0=None) -> None:
         try:
             req = json.loads(body) if body else {}
         except ValueError:
@@ -341,9 +347,13 @@ class Soak:
         if not isinstance(reply, dict):
             reply = {}
         samples = req.get("samples") or []
+        delay = round(net0 - samples[-1]["utc_ms"]) if samples and net0 is not None else None
+        ctl = req.get("control") or {}
         accepted = 0
         last = reply.get("last_accepted_utc_ms")
         with self.lock:
+            if delay is not None:
+                self.delays.append(delay)
             if status in (200, 503) and isinstance(last, (int, float)):
                 for s in samples:
                     if self.acked_ms < s["utc_ms"] <= last:
@@ -356,7 +366,10 @@ class Soak:
         log.write(json.dumps({"t": utc_iso(t0), "ms": round((time.time() - t0) * 1000), "status": status,
                               "code": reply.get("code"), "err": err, "n": len(samples), "accepted": accepted,
                               "server_accepted": reply.get("accepted"), "duplicates": reply.get("duplicates"),
-                              "last_accepted": last}) + "\n")
+                              "last_accepted": last, "delay_ms": delay,
+                              "newest_received_age_ms": ctl.get("newest_received_age_ms"),
+                              "input_age_ms": {k: v.get("age_ms") for k, v in (ctl.get("inputs") or {}).items()}})
+                  + "\n")
         log.flush()
 
     def event(self, what: str, **kw) -> None:
@@ -528,7 +541,10 @@ class Soak:
                     r = [s, s]
                     out.append(r)
             runs.append([{"from": utc_iso(a), "to": utc_iso(b + 1), "seconds": b - a + 1} for a, b in out])
+        d = sorted(self.delays)
+        pick = lambda q: d[min(len(d) - 1, int(q * len(d)))] if d else None  # noqa: E731
         report = {
+            "delay_ms": {"batches": len(d), "median": pick(0.5), "p99": pick(0.99), "max": d[-1] if d else None},
             "stream_id": self.stream_id, "station": self.station, "out": str(self.out),
             "seconds": len(secs),
             "produced": sum(self.produced.values()), "queued": sum(self.queued.values()),

@@ -17,12 +17,15 @@ import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
 import calibration as C
+import control
+import control_panel
 import sensor_fault
 import theme as T
 from theme import Metric, button, card, label, set_prop
 
 INCREASING = "increasing"
 DECREASING = "decreasing"
+IN_USE_TEXT = "The station is using this HTFP: no zero, calibration or save here until it is done."
 
 
 class ReadingUnit:
@@ -233,6 +236,7 @@ class SequenceDialog(QtWidgets.QDialog):
 class CalibrationWindow(QtWidgets.QWidget):
     saved = QtCore.pyqtSignal()
     closed = QtCore.pyqtSignal()
+    sync_clock = QtCore.pyqtSignal()
 
     def __init__(self, path: str | Path, parent=None):
         super().__init__(parent)
@@ -256,6 +260,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         # for): such a channel is shown read-only, zeroed and calibrated at
         # the station, never here (no local tare on top of the station's).
         self.station: Optional[dict] = None
+        self.in_use = False              # the station depends on this HTFP now: all read-only
         self._build()
         self._load(initial=True)
         self._stall_timer = QtCore.QTimer(self)
@@ -287,6 +292,16 @@ class CalibrationWindow(QtWidgets.QWidget):
             self.abort_capture("the ground station now owns this channel's calibration")
         self._refresh()
 
+    def set_control(self, view: control.ControlView, notes: tuple = ()) -> None:
+        self.banner.show_view(view, notes)
+        if view.in_use != self.in_use:
+            self.in_use = view.in_use
+            if self.in_use and self.capture_busy:
+                self.abort_capture(IN_USE_TEXT)
+            if self.in_use and self._dialog is not None:
+                self._dialog.close()
+            self._refresh()
+
     @property
     def dirty(self) -> bool:
         return bool(self.dirty_channels)
@@ -309,6 +324,8 @@ class CalibrationWindow(QtWidgets.QWidget):
     def _build(self) -> None:
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        self.banner = control_panel.ControlBanner(self.sync_clock.emit)
+        outer.addWidget(self.banner)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -654,6 +671,9 @@ class CalibrationWindow(QtWidgets.QWidget):
         self._refresh()
 
     def _save(self) -> None:
+        if self.in_use:
+            self.set_status(IN_USE_TEXT, "warn")
+            return
         key = self.key
         try:
             saved = C.save_channel(self.path, self.cfg, key, self.base_revision)
@@ -1042,9 +1062,9 @@ class CalibrationWindow(QtWidgets.QWidget):
         else:
             self._set_badge(self.dirty_badge, "SAVED", "ok")
         self.save_btn.setText(f"Save {s.label}")
-        self.save_btn.setEnabled(dirty_here and not self.capture_busy)
-        self.discard_btn.setEnabled(self.dirty and not self.capture_busy)
-        self.reload_btn.setEnabled(not self.capture_busy)
+        self.save_btn.setEnabled(dirty_here and not self.capture_busy and not self.in_use)
+        self.discard_btn.setEnabled(self.dirty and not self.capture_busy and not self.in_use)
+        self.reload_btn.setEnabled(not self.capture_busy and not self.in_use)
         self.unit_lbl.setText(s.expected_unit)
         self.known_mass.setPlaceholderText(s.expected_unit)
         self.known_mass_lbl.setText("CURRENT MASS (START HIGH)" if self.direction == DECREASING else "NEXT KNOWN MASS")
@@ -1062,11 +1082,12 @@ class CalibrationWindow(QtWidgets.QWidget):
         owned = self.station_owned
         for w in (self.cont_seq_btn, self.finish_zero_btn, self.capture_zero_btn, self.add_point_btn,
                   self.refit_btn, self.reset_btn, self.apply_linear_btn, self.remove_point_btn, self.remove_zero_btn):
-            w.setEnabled(not busy and not owned)
-        self.new_seq_btn.setEnabled(not busy and not owned)
+            w.setEnabled(not busy and not owned and not self.in_use)
+        self.new_seq_btn.setEnabled(not busy and not owned and not self.in_use)
         rev = (self.station or {}).get("revision")
-        self.station_lbl.setVisible(owned)
+        self.station_lbl.setVisible(owned or self.in_use)
         self.station_lbl.setText(
+            IN_USE_TEXT if self.in_use else
             f"The ground station owns this channel's calibration (revision {rev}): zero and calibrate it "
             "at the station (its Re-zero moves only the zero). The station's calibration is what the HTFP "
             "uses; the local entries below are kept in the file but not applied, and are read-only here."
@@ -1083,7 +1104,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         needs_zero = needs_zero and not owned
         self.pt_zero_lbl.setVisible(needs_zero)
         self.pt_zero_btn.setVisible(needs_zero)
-        self.pt_zero_btn.setEnabled(not busy)
+        self.pt_zero_btn.setEnabled(not busy and not self.in_use)
         self._fill_table(ch)
         self._fill_plot(ch)
         self._refresh_steps()

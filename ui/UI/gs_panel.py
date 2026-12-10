@@ -142,8 +142,10 @@ class GsSection:
     """Paired station, token expiry, certificate handling, Pair / Re-pair /
     Forget, and the link status."""
 
-    def __init__(self, worker, confirm: Callable[[str, str], bool]) -> None:
+    def __init__(self, worker, confirm: Callable[[str, str], bool],
+                 may: Callable[[str], bool] = lambda action: True) -> None:
         self.worker = worker
+        self._may = may                  # asks first while the station uses this HTFP
         self.setup: Optional[gs_pairing.GsSetup] = getattr(worker, "gs_setup", None)
         self._confirm = confirm
         self.frame = card()
@@ -266,12 +268,12 @@ class GsSection:
         s = self.setup
         if s is None or s.store is None:
             return
-        if on and not self._confirm("Ignore station certificate",
+        if not self._may("Change the certificate check") or on and not self._confirm("Ignore station certificate",
                                     "The station's https certificate will not be checked: someone on the network "
                                     "could read the upload token and the data, or pose as the station.\n\n"
                                     "Pairing over http://<station>:3000 pins the certificate instead. Continue?"):
             self.insecure_box.blockSignals(True)
-            self.insecure_box.setChecked(False)
+            self.insecure_box.setChecked(not on)
             self.insecure_box.blockSignals(False)
             return
         s.store.tls_insecure = on
@@ -279,7 +281,7 @@ class GsSection:
 
     def open_pair_dialog(self) -> Optional[PairDialog]:
         s = self.setup
-        if s is None or s.store is None:
+        if s is None or s.store is None or not self._may("Pair again"):
             return None
         p = s.pairing()
         url = s.url_arg or (p.url if p else "")
@@ -295,7 +297,7 @@ class GsSection:
 
     def forget(self) -> None:
         s = self.setup
-        if s is None or s.store is None or s.pairing() is None:
+        if s is None or s.store is None or s.pairing() is None or not self._may("Forget the station"):
             return
         if not self._confirm("Forget ground station", "Forget this station's pairing and its upload token? "
                                                        "Live streaming and launch-file uploads stop until you pair "

@@ -15,6 +15,8 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6 import QtCore, QtWidgets
 
+import control
+import control_panel
 import htfp_protocol as P
 import gs_panel
 import plot_overlay as PO
@@ -153,7 +155,14 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__(parent)
         self.worker = worker
         self._send_command = send_command or (worker.send_command if worker is not None else None)
-        self.setWindowTitle(f"HTFP — {port_label}" if port_label else "HTFP")
+        name = f"HTFP {control.APP_VERSION}"
+        self.setWindowTitle(f"{name} — {port_label}" if port_label else name)
+        self._control = control.ControlView()
+        self._close_ok = False           # closing was confirmed
+        self._asking = False             # the "Keep running" question is open
+        self._cal_path_used = ""
+        self._cal_reload_held = False    # the file changed while the station uses this HTFP
+        self._power = control_panel.Power()
         self._port_label = port_label
         self._paused = False
         self._saving_active = False
@@ -197,6 +206,8 @@ class MainWindow(QtWidgets.QMainWindow):
         outer = QtWidgets.QVBoxLayout(root)
         outer.setContentsMargins(16, 16, 16, 12)
         outer.setSpacing(12)
+        self.control_banner = control_panel.ControlBanner(self._sync_clock_again)
+        outer.addWidget(self.control_banner)
         outer.addWidget(self._build_header())
         outer.addWidget(self._build_strip())
 
@@ -216,7 +227,7 @@ class MainWindow(QtWidgets.QMainWindow):
         side_l.addWidget(self._build_recording())
         side_l.addWidget(self._build_launch())
         side_l.addWidget(self._build_calibration())
-        self.gs_section = gs_panel.GsSection(worker, lambda t, x: self._confirm(t, x))
+        self.gs_section = gs_panel.GsSection(worker, lambda t, x: self._confirm(t, x), self._may)
         side_l.addWidget(self.gs_section.frame)
         side_l.addWidget(self._build_config())
         side_l.addStretch(1)
@@ -240,6 +251,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._age_timer.setInterval(500)
         self._age_timer.timeout.connect(self._refresh_ages)
         self._age_timer.start()
+        self._control_timer = QtCore.QTimer(self)
+        self._control_timer.setInterval(250)
+        self._control_timer.timeout.connect(self.refresh_control)
+        self._control_timer.start()
 
         if worker is not None:
             self.connect_worker(worker)
@@ -590,7 +605,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.open_cal_btn = button("Open calibration", "accent")
         self.open_cal_btn.clicked.connect(self.open_calibration_window)
         self.reload_cal_btn = button("Reload")
-        self.reload_cal_btn.clicked.connect(self._reload_calibration_from_file)
+        self.reload_cal_btn.clicked.connect(self._on_reload_calibration)
         row.addWidget(self.open_cal_btn, 1)
         row.addWidget(self.reload_cal_btn)
         lay.addLayout(row)
@@ -646,6 +661,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def set_calibration_filename(self, filename: str) -> None:
         self.calib_filename_edit.setText(filename)
+        self._cal_path_used = filename
         self._refresh_calibration_watch()
 
     def _get_filename(self) -> str:
@@ -1126,6 +1142,43 @@ class MainWindow(QtWidgets.QMainWindow):
         self.fs_hint.setText("Board is Idle: the new FS applies immediately." if live and idle else
                              "Only while the board is Idle.")
 
+    # ------------------------------------------------------------------
+    # The HTFP in place of the DAQ (control.py)
+    # ------------------------------------------------------------------
+    def refresh_control(self) -> None:
+        if self.worker is None or not hasattr(self.worker, "control_view"):
+            return
+        v = self._control = self.worker.control_view()
+        self._power.update(v.shown)
+        notes = self._power.notes()
+        cal = self._cal_valid or {}
+        pt_off = self.pt_role_combo.currentData() == "off"
+        notes += tuple(f"{name}: no calibration" for key, name in (("ch1", "KG1000"), ("ch0", "KG50"), ("iadc", "PT"))
+                       if cal.get(key) is False and not (key == "iadc" and pt_off))
+        self.control_banner.show_view(v, notes)
+        if self._cal_window is not None:
+            self._cal_window.set_control(v, notes)
+        if self._cal_reload_held and not v.in_use:
+            self._cal_reload_held = False
+            self._reload_calibration_from_file()
+
+    def _sync_clock_again(self) -> None:
+        if self.worker is not None:
+            self.worker.sync_clock_again()
+
+    def _may(self, action: str) -> bool:
+        """Ask before `action` while the station uses this HTFP."""
+        self.refresh_control()
+        if not self._control.in_use:
+            return True
+        if self._asking:
+            return False
+        self._asking = True
+        try:
+            return control_panel.ask_keep_running(self, self._control, action)
+        finally:
+            self._asking = False
+
     def _confirm(self, title: str, text: str) -> bool:
         resp = QtWidgets.QMessageBox.question(self, title, text,
                                               QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
@@ -1178,6 +1231,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_pt_role(self, _index: int) -> None:
         role = self.pt_role_combo.currentData()
         if self.worker is not None:
+            if role != self.worker.pt_role and not self._may("Change the PT role"):
+                self.pt_role_combo.blockSignals(True)
+                self.pt_role_combo.setCurrentIndex(self.pt_role_combo.findData(self.worker.pt_role))
+                self.pt_role_combo.blockSignals(False)
+                return
             self.worker.set_pt_role(role)
         self._apply_pt_role_labels(role)
 
@@ -1195,7 +1253,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_apply_fs(self) -> None:
         fs = int(self.fs_spin.value())
-        if self.worker is not None:
+        if self.worker is not None and self._may("Change the ADC filter"):
             self.worker.send_config(fs)
 
     # ------------------------------------------------------------------
@@ -1312,14 +1370,29 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
 
     def _on_calibration_filename_edited(self) -> None:
+        # editingFinished also comes when the field only loses the focus.
+        if self._get_calibration_filename() != self._cal_path_used and not self._may("Load the calibration file"):
+            self.calib_filename_edit.setText(self._cal_path_used)
+            return
+        self._cal_path_used = self._get_calibration_filename()
         self._refresh_calibration_watch()
         self.calibration_path_changed.emit(self._get_calibration_filename())
         self.calib_status_lbl.setText("Calibration path updated, reload requested")
 
     def _on_calibration_file_changed(self, _path: str) -> None:
+        self.refresh_control()
+        if self._control.in_use:
+            self._cal_reload_held = True
+            self.calib_status_lbl.setText("Calibration file changed: loaded when the station no longer uses this HTFP")
+            QtCore.QTimer.singleShot(150, self._refresh_calibration_watch)
+            return
         self.calibration_saved.emit()
         self.calib_status_lbl.setText("Calibration file changed: reloaded")
         QtCore.QTimer.singleShot(150, self._refresh_calibration_watch)
+
+    def _on_reload_calibration(self) -> None:
+        if self._may("Load the calibration file"):
+            self._reload_calibration_from_file()
 
     def _reload_calibration_from_file(self) -> None:
         self.calibration_saved.emit()
@@ -1337,6 +1410,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._cal_window.set_station((self._cal_valid or {}).get("station"))
         self._cal_window.saved.connect(self._on_calibration_window_saved)
         self._cal_window.closed.connect(self._on_calibration_window_closed)
+        self._cal_window.sync_clock.connect(self._sync_clock_again)
+        self.refresh_control()
         self._cal_window.resize(1280, 900)
         self._cal_window.show()
 
@@ -1356,8 +1431,15 @@ class MainWindow(QtWidgets.QMainWindow):
         set_prop(lbl, "badge", tone)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if not self._close_ok and not self._may("Close the app"):
+            event.ignore()
+            return
+        self._close_ok = True
         if self._cal_window is not None:
             if not self._cal_window.close():
+                self._close_ok = False
                 event.ignore()
                 return
+        self._control_timer.stop()
+        self._power.update(False)
         super().closeEvent(event)
