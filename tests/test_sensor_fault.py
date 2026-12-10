@@ -476,6 +476,41 @@ class WorkerFaults(unittest.TestCase):
         self.assertTrue(self.w._health.faulted("pt"))
         self.assertTrue(all(x.pt_v is None for x in queued))
 
+    def test_without_any_t0_the_thrust_opens_the_window(self):
+        self.run_burn(1.0, 20, station=False)                # rough before: a fault, held back
+        self.assertTrue(self.w._health.withheld("pt"))
+        kg = {"now": 0.0}
+        real = self.w._cal.ch1
+        self.w._cal.ch1 = type("Cell", (), {"valid": True, "__call__": lambda _s, v: kg["now"]})()
+        _, t = self.run_burn(1.0, 4, t0=2_000_000, station=False)
+        kg["now"] = 300.0                                    # ignition
+        _, t = self.run_burn(1.0, 10, t0=t, station=False)
+        self.assertTrue(self.w._thrust_step.burning(t))
+        queued, _ = self.run_burn(2.0, 10, t0=t, station=False)
+        self.assert_all_pressure(queued)
+        self.w._cal.ch1 = real
+
+    def test_thrust_step(self):
+        def feed(kg, seconds, t0=0, w=None):
+            w = w or F.ThrustStep()
+            n = int(seconds * 300)
+            for i in range(n):
+                w.feed(t0 + int(i * 1e6 / 300), kg(i / 300))
+            return w, t0 + int(seconds * 1e6)
+        w, t = feed(lambda x: 0.0 if x < 2 else min(300.0, 3000 * (x - 2)), 3)
+        self.assertTrue(w.burning(t) and w.burning(t + 15_000_000))
+        self.assertFalse(w.burning(t + 25_000_000))
+        self.assertFalse(w.burning(None))
+        for name, kg in (("jack, 600 kg in 10 s", lambda x: 60 * x),
+                         ("a 20 kg weight put on", lambda x: 20.0 * (x > 2)),
+                         ("burnout", lambda x: 300.0 * (x < 2)),
+                         ("single wild readings", lambda x: 5000.0 * (int(x * 300) % 100 == 0))):
+            with self.subTest(name):
+                w, t = feed(kg, 10)
+                self.assertFalse(w.burning(t))
+        w, t = feed(lambda x: 300.0, 1, t0=0, w=feed(lambda x: 0.0, 1, t0=50_000_000)[0])
+        self.assertFalse(w.burning(t))                       # the board restarted in between
+
     def test_burn_window_edges(self):
         w = F.in_burn_window
         self.assertFalse(w(None, 0.0))

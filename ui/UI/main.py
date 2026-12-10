@@ -168,6 +168,7 @@ class RadioWorker(QtCore.QThread):
         # Per-channel fault detection (sensor_fault.py): a faulted channel's
         # calibrated values are not recorded or sent, the UI shows "No sensor".
         self._health = sensor_fault.SensorHealth()
+        self._thrust_step = sensor_fault.ThrustStep()
         self._ch1_bad = False      # the newest ch1 conversion was railed / in error
         self._ch0_bad = False      # the newest ch0 conversion was railed / in error
         self._last_sample_ms: Optional[float] = None
@@ -804,6 +805,10 @@ class RadioWorker(QtCore.QThread):
         burn = sensor_fault.in_burn_window(
             self._gs_t0_net_ms, self._gs.clock.now_ms() if self._gs is not None else None,
             max((s.utc_us / 1000.0 for s in samples if s.synced), default=None))
+        for s in samples:
+            if s.channel == 1 and abs(s.volts) < calibration.AD_RAIL_V and cal.ch1.valid and not health.faulted("ch1"):
+                self._thrust_step.feed(s.board_us, cal.ch1(s.volts))
+        burn = burn or self._thrust_step.burning(samples[-1].board_us if samples else None)
         if block is not None:
             ad_bad, pt_bad, events = health.feed_block(block, samples, state, self._tank_pt, burn)
             for ev in events:

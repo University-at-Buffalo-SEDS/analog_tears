@@ -34,6 +34,8 @@ before the fault qualifies. The main window keeps showing it until clicked.
 from __future__ import annotations
 
 import math
+import statistics
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -71,6 +73,11 @@ PT_NOISE_MIN_N = 8
 STATE_IDLE = 0
 BURN_BEFORE_S = 60.0
 BURN_AFTER_S = 20.0
+# Without a T0 (no station, or lost before the countdown) the thrust itself
+# opens it: the 1000 kg cell up by this much within THRUST_STEP_S. A jack or a
+# hanging weight is slower or smaller.
+THRUST_STEP_KG = 50.0
+THRUST_STEP_S = 0.5
 
 # Calibrated 0 psi this far from the PT's 0.5 V point means the calibration
 # was never zeroed at ambient (e.g. b = 0: 0 psi at 0 V).
@@ -212,6 +219,36 @@ def in_burn_window(t0_ms: Optional[float], *times_ms: Optional[float]) -> bool:
     if t0_ms is None:
         return False
     return any(t is not None and -BURN_BEFORE_S * 1e3 <= t - t0_ms <= BURN_AFTER_S * 1e3 for t in times_ms)
+
+
+class ThrustStep:
+    """A burn seen from the 1000 kg cell, in board time."""
+
+    def __init__(self) -> None:
+        self._kg: deque[tuple[int, float]] = deque()
+        self._seen_us: Optional[int] = None
+
+    def feed(self, t_us: int, kg: float) -> None:
+        """One good conversion (never a railed one: an open lead is a step too)."""
+        if not math.isfinite(kg):
+            return
+        if self._kg and t_us < self._kg[-1][0]:
+            self._kg.clear()                     # board restarted
+            self._seen_us = None
+        self._kg.append((t_us, kg))
+        while t_us - self._kg[0][0] > THRUST_STEP_S * 1e6:
+            self._kg.popleft()
+        if len(self._kg) < 2 * MIN_SAMPLES:
+            return
+        # Medians, so that single readings make no step.
+        old = statistics.median(v for _, v in list(self._kg)[:5])
+        new = statistics.median(v for _, v in list(self._kg)[-5:])
+        if new - old >= THRUST_STEP_KG:
+            self._seen_us = t_us
+
+    def burning(self, t_us: Optional[int]) -> bool:
+        return (self._seen_us is not None and t_us is not None
+                and 0 <= t_us - self._seen_us <= BURN_AFTER_S * 1e6)
 
 
 @dataclass
