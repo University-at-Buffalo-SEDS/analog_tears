@@ -155,6 +155,7 @@ class RadioWorker(QtCore.QThread):
         self._gs_t0_net_ms: Optional[float] = None
         self._gs_kind = "idle"
         self._gs_launched = False
+        self._gs_session = None
         self._report = control.ControlReport()   # the HTFP in place of the DAQ
         # A simulated board never changes a station's calibration.
         self.sync_calibration = not self.radio.simulate
@@ -305,7 +306,7 @@ class RadioWorker(QtCore.QThread):
                 elif kind == "resolve_calibration":
                     self._resolve_calibration(msg[1], msg[2])
                 elif kind == "gs_clock":
-                    self._on_gs_clock(msg[1])
+                    self._on_gs_clock(msg[1], msg[2])
                 elif kind == "gs_status":
                     self._emit_gs_status()
                 elif kind == "gs_config":
@@ -1120,23 +1121,34 @@ class RadioWorker(QtCore.QThread):
                            f"{'upload token' if cfg.upload_token else 'no upload token'})" if cfg else "off"))
         self._emit_gs_status()
 
-    def _on_gs_clock(self, clock: "gs_link.GsClock") -> None:
+    def _on_gs_clock(self, clock: "gs_link.GsClock", st: Optional[dict] = None) -> None:
         self._gs_kind = clock.kind
         if clock.t0_net_ms is not None:
             self._gs_t0_net_ms = clock.t0_net_ms
             self._thrust.set_t0(clock.t0_net_ms)
-            host_ms = self._gs.clock.to_host_ms(clock.t0_net_ms) if self._gs is not None else None
-            if host_ms is not None:
-                self.launch.gs_clock(host_ms / 1000.0)
-                running = self._gs.clock.now_ms() <= clock.t0_net_ms + self.launch.POST_S * 1000.0
-                if running and not self._gs_launched:
-                    self._gs_launched = True
-                    self._log_event("info", "gs_launch", "The station launched")
-                    self.gs_launch.emit()
-        elif clock.kind == "idle":
+        # The recording follows the window the DAQ was given (launch_log); a
+        # station without it: the launch clock.
+        follows_log = st is not None and "launch_log" in st
+        win = st["launch_log"] if follows_log else None
+        t0 = win["t0_utc_ms"] if win else None if follows_log else clock.t0_net_ms
+        session = win["session"] if win else None
+        if t0 is not None:
+            self._launch_window(t0, session)
+        elif follows_log or clock.kind == "idle":
             self._gs_launched = False
             self.launch.gs_clock(None)
         self._emit_gs_status()
+
+    def _launch_window(self, t0_net_ms: float, session) -> None:
+        net_now = self._gs.clock.now_ms() if self._gs is not None else None
+        host_ms = self._gs.clock.to_host_ms(t0_net_ms) if self._gs is not None else None
+        if host_ms is None or net_now is None or net_now > t0_net_ms + self.launch.POST_S * 1000.0:
+            return                               # over: the value stays until the station resets it
+        self.launch.gs_clock(host_ms / 1000.0)
+        if not self._gs_launched or session != self._gs_session:
+            self._gs_launched, self._gs_session = True, session
+            self._log_event("info", "gs_launch", "The station launched")
+            self.gs_launch.emit()
 
     def _emit_gs_status(self) -> None:
         st = dict(self._gs.status) if self._gs is not None else {"ok": False, "label": "off"}

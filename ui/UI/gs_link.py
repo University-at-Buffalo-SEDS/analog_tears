@@ -146,6 +146,18 @@ class GsClock:
     t0_net_ms: Optional[float]      # T0 on the GS network clock, None when idle
 
 
+def log_window(reply: dict) -> Optional[dict]:
+    """launch_log: the recording window the station gave the DAQ, from the
+    accepted Launch on, also when the Valve Board never confirms it: {session,
+    t0_utc_ms, end_utc_ms} in network time, or None without a launch."""
+    d = reply.get("launch_log")
+    if not isinstance(d, dict) or not all(
+            isinstance(d.get(k), (int, float)) and not isinstance(d.get(k), bool) and math.isfinite(d[k])
+            for k in ("t0_utc_ms", "end_utc_ms")):
+        return None
+    return {"session": d.get("session"), "t0_utc_ms": float(d["t0_utc_ms"]), "end_utc_ms": float(d["end_utc_ms"])}
+
+
 def t0_from_clock(msg: dict, now_net_ms: float, t0_utc_ms: Optional[float] = None) -> GsClock:
     """T0 from a launch_clock object (htfp-live-ingest.md section 4):
     t_minus: anchor + duration (duration = countdown length); t_plus: anchor.
@@ -848,7 +860,7 @@ class GsClient(threading.Thread):
             now_net = self.clock.now_ms() or t_recv
             clk = t0_from_clock(reply.get("launch_clock") or {}, now_net, reply.get("t0_utc_ms"))
             self._fire_window = clk.kind != "idle" and (clk.t0_net_ms is None or now_net - clk.t0_net_ms < FIRE_WINDOW_MS)
-            self._on_clock(clk, {"ok": True})
+            self._on_clock(clk, {"ok": True, **({"launch_log": log_window(reply)} if "launch_log" in reply else {})})
         if reply.get("tank_pressure_source") is not None:
             self.tank_pressure_source = reply["tank_pressure_source"]
         last = reply.get("last_accepted_utc_ms")

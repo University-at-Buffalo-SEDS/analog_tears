@@ -78,6 +78,30 @@ class EndToEnd(unittest.TestCase):
         self.pump(0.1)
         self.assertTrue(self.win._saving_active)
         w.launch.close()
+        # launch_log, what the DAQ was given: it starts without a launch clock
+        # (the Valve Board never confirmed), and nothing else does then.
+        idle = G.GsClock("idle", None)
+        log = lambda s, t: {"launch_log": G.log_window({"launch_log": {  # noqa: E731
+            "session": s, "t0_utc_ms": t, "end_utc_ms": t + 20_000}})}
+        self.win._saving_active = False
+        w._on_gs_clock(idle, {"launch_log": None})
+        self.assertEqual(w.launch.phase, "armed")
+        w._on_gs_clock(G.GsClock("t_minus", now + 10_000), {"launch_log": None})
+        self.assertEqual(w.launch.phase, "armed")
+        w._on_gs_clock(idle, log(7, now - 60_000))            # an old window
+        self.assertEqual(w.launch.phase, "armed")
+        w._on_gs_clock(idle, log(8, now + 10_000))
+        self.pump(0.1)
+        self.assertEqual((w.launch.phase, self.win._saving_active), ("open", True))
+        self.win._saving_active = False
+        w._on_gs_clock(idle, log(8, now + 9_000))             # corrected: the same launch
+        self.pump(0.1)
+        self.assertFalse(self.win._saving_active)
+        w._on_gs_clock(idle, log(9, now + 14_000))            # a new one
+        self.pump(0.1)
+        self.assertTrue(self.win._saving_active)
+        self.assertIsNone(G.log_window({"launch_log": {"t0_utc_ms": "x"}}))
+        w.launch.close()
         w._gs = None
 
     def tearDown(self):
