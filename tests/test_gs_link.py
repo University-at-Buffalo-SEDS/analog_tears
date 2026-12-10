@@ -403,6 +403,29 @@ class Client(unittest.TestCase):
                 self.assertFalse({"kg1000_v", "kg50_v", "pt_v"} & set(smp))
                 self.assertEqual(smp["kg1000"], 1.0)
 
+    def test_chip_temperatures_go_only_to_a_station_that_takes_them(self):
+        base = ["kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts"]
+        self.gs.features = base
+        self.c.step()
+        t = int(self.c.clock.now_ms())
+
+        def send(i, *temps):
+            self.c.queue_samples([G.LiveSample(t + 10 * i + j, 1.0, 5.0, 1.0, 600.0, mcu_temp_c=m, adc_temp_c=a)
+                                  for j, (m, a) in enumerate(temps)])
+            self.c.step()
+            b = self.gs.batches[-1]
+            self.assertEqual(len(b["samples"]), len(temps))
+            return {k: b[k] for k in ("mcu_temp_c", "adc_temp_c") if k in b}
+
+        self.assertEqual(send(0, (31.44, 29.8)), {})
+        self.gs.features = base + ["chip_temps"]
+        self.c.step()
+        self.assertNotIn("mcu_temp_c", self.gs.batches[-1])              # a heartbeat carries none
+        # One pair per batch, of its newest sample; unknown or impossible ones are left out.
+        self.assertEqual(send(1, (31.0, 29.0), (31.44, 29.8)), {"mcu_temp_c": 31.4, "adc_temp_c": 29.8})
+        self.assertEqual(send(2, (None, -12.0)), {"adc_temp_c": -12.0})
+        self.assertEqual(send(3, (float("nan"), 400.0)), {})
+
     def test_raw_volts_stream_for_channels_without_calibration(self):
         """Nothing calibrated: only raw volts, which a raw_volts station takes
         (it can calibrate from them) and an older one never sees, uncounted."""

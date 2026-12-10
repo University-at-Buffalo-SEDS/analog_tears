@@ -86,6 +86,8 @@ class WorkerFollowsTheStation(unittest.TestCase):
         self.assertTrue(local)
         s = local[-1]
         self.assertIsNone(s.cal_revision)
+        self.assertAlmostEqual(s.adc_temp_c, 27.0)                          # the board's STATUS
+        self.assertAlmostEqual(s.mcu_temp_c, 31.5, delta=0.3)
         self.assertTrue(math.isfinite(s.kg1000_v) and math.isfinite(s.pt_v))
         self.assertAlmostEqual(s.kg1000, w._cal.ch1(s.kg1000_v), places=6)   # the local file
         # Every time-check change is in the always-on GS link log, with its lateness.

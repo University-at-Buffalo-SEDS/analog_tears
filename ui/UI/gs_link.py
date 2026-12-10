@@ -104,7 +104,7 @@ BACKOFF_MAX_MS = 4000.0
 # Station features (reply `features`) that allow the newer sample shape;
 # without them the client sends what every station accepts.
 FEATURES = ("kg1000_absent", "pressure_absent", "per_field_validation", "raw_volts", "htfp_calibration",
-            "simulated_flag")
+            "simulated_flag", "chip_temps")
 # A simulated board (sim mode, soak runs): every batch says "simulated": true
 # to a station listing SIMULATED_FEATURE, so its recordings can never pass for
 # a real test; the stream_id also starts with SIM_STREAM_PREFIX for any station.
@@ -114,6 +114,10 @@ SIM_STREAM_PREFIX = "SIM-"
 # The cells in AD7193 pin volts, the PT in volts at its connector; sent even
 # for a channel without calibration (the station can calibrate it from them).
 RAW_FIELDS = (("kg1000_v", "kg1000_v"), ("kg50_v", "kg50_v"), ("pt_v", "pt_v"))
+# Chip temperatures per batch (feature chip_temps): batch field = LiveSample
+# attribute. The STM32's and the AD7193's own sensors, not the load cells'.
+CHIP_TEMPS = ("mcu_temp_c", "adc_temp_c")
+CHIP_TEMP_RANGE = (-40.0, 125.0)
 # The station-owned HTFP calibration (feature htfp_calibration): every reply's
 # HTFP_CAL_REVISION_KEY names its revision; a new one is fetched from here.
 HTFP_CAL_ROUTE = "/api/ingest/live/HTFP/calibration"
@@ -398,6 +402,8 @@ class LiveSample:
     kg50_v: Optional[float] = None       # raw: 50 kg cell, AD7193 pin volts
     pt_v: Optional[float] = None         # raw: PT connector volts
     cal_revision: Optional[int] = None   # station calibration revision used (None: local)
+    mcu_temp_c: Optional[float] = None   # chip temperatures of the newest STATUS before it
+    adc_temp_c: Optional[float] = None
 
     def absent(self) -> tuple[bool, bool, bool]:
         """(kg50_absent, kg1000_absent, pressure_absent)"""
@@ -688,6 +694,11 @@ class GsClient(threading.Thread):
             body["simulated"] = True
         if "htfp_calibration" in feats and batch and batch[0].cal_revision is not None:
             body["calibration_revision"] = int(batch[0].cal_revision)
+        if "chip_temps" in feats and batch:
+            for k in CHIP_TEMPS:
+                v = getattr(batch[-1], k)
+                if _finite(v) and CHIP_TEMP_RANGE[0] <= v <= CHIP_TEMP_RANGE[1]:
+                    body[k] = round(v, 1)
         self._tokens -= len(batch)
         if self._pressure_role == "chamber":
             # Only when needed: stations before pressure_role refuse unknown

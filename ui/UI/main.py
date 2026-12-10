@@ -787,7 +787,7 @@ class RadioWorker(QtCore.QThread):
                     kg50_v=None if (ch0_fault or self._ch0_bad) else ch0_v,
                     pt_v=(None if s.iadc is None or pt_fault or pt_bad[i] or self._pt_role == "off"
                           else pt_volts(s.iadc)),
-                    cal_revision=cal.station_revision))
+                    cal_revision=cal.station_revision, mcu_temp_c=rows.mcu_temp_c, adc_temp_c=rows.adc_temp_c))
             lines_for_launch.append((s.board_us, line))
             self._recent.append([now, line, logging])
             if logging:

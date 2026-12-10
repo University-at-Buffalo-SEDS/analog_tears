@@ -290,6 +290,10 @@ sequences or controls the HTFP.
   and `pt_v` (volts at the PT connector), also for a channel with no
   calibration or in fault: the station can calibrate the HTFP from them. An
   older station never sees these fields (it refuses unknown ones).
+- **Chip temperatures.** To a station that lists `chip_temps`, every batch with
+  samples also carries `mcu_temp_c` and `adc_temp_c` (°C, the STM32's and the
+  AD7193's own sensors, not the load cells'), as known at its newest sample.
+  An unknown one, or one outside -40 to 125, is left out.
 - **The station owns the calibration.** A station that lists
   `htfp_calibration` names its HTFP calibration revision in every reply; on a
   new revision the UI fetches `GET /api/ingest/live/HTFP/calibration`
