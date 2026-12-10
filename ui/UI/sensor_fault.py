@@ -26,6 +26,10 @@ While a channel is in fault the UI shows "No sensor / fault", its calibrated
 values are not recorded (raw volts / counts are) and never go to the ground
 station. A single bad conversion's calibrated value is dropped too, before
 the fault qualifies (a railed reading is not a measurement).
+
+A load cell that read clean and then has a bad conversion counts one *break*
+(SensorHealth.breaks), however short: a lead that opens for a moment recovers
+before the fault qualifies. The main window keeps showing it until clicked.
 """
 from __future__ import annotations
 
@@ -213,7 +217,7 @@ def in_burn_window(t0_ms: Optional[float], *times_ms: Optional[float]) -> bool:
 @dataclass
 class Transition:
     channel: str        # ch0 | ch1 | pt
-    kind: str           # start | end
+    kind: str           # start | end | break
     reason: str
     board_us: int
 
@@ -222,6 +226,8 @@ class Transition:
         label = LABELS[self.channel]
         if self.kind == "start":
             return f"{label}: FAULT, no sensor ({REASON_TEXT.get(self.reason, self.reason)})"
+        if self.kind == "break":
+            return f"{label}: signal broke off ({REASON_TEXT.get(self.reason, self.reason)}); check the lead"
         return f"{label}: fault cleared"
 
 
@@ -232,6 +238,10 @@ class SensorHealth:
 
     def __init__(self) -> None:
         self.q = {c: FaultQualifier() for c in CHANNELS}
+        # Load cells: breaks in a clean signal since the start, and the start
+        # of the current clean run (None: not clean since the last bad reading).
+        self.breaks = {"ch0": 0, "ch1": 0}
+        self._clean: dict[str, Optional[tuple[int, int]]] = {"ch0": None, "ch1": None}
         # Set from the board's HELLO: firmware 2.1+ flags AD7193 errors per channel.
         self.per_channel_errors = False
 
@@ -246,6 +256,19 @@ class SensorHealth:
 
     def snapshot(self) -> dict:
         return {c: {"fault": q.faulted, "reason": q.reason if q.faulted else ""} for c, q in self.q.items()}
+
+    def _broke(self, channel: str, t_us: int, bad: bool) -> bool:
+        """One load cell conversion; True when it ends a clean run of at least
+        RECOVER_S and MIN_SAMPLES, so one wiggle of a lead is one break."""
+        run = self._clean[channel]
+        if not bad:
+            self._clean[channel] = (t_us, 1) if run is None or t_us < run[0] else (run[0], run[1] + 1)
+            return False
+        self._clean[channel] = None
+        if run is None or run[1] < MIN_SAMPLES or t_us - run[0] < int(RECOVER_S * 1e6):
+            return False
+        self.breaks[channel] += 1
+        return True
 
     def reset_pt(self) -> None:
         """The PT stream was turned off (role off): no verdict on it."""
@@ -263,6 +286,8 @@ class SensorHealth:
         for s, (bad, why), (pbad, pwhy) in zip(samples, ad, pt):
             key = "ch1" if s.channel == 1 else "ch0" if s.channel == 0 else None
             if key is not None:
+                if self._broke(key, s.board_us, bad):
+                    events.append(Transition(key, "break", why, s.board_us))
                 ev = self.q[key].update(s.board_us, bad, why)
                 if ev:
                     events.append(Transition(key, ev, self.q[key].reason, s.board_us))

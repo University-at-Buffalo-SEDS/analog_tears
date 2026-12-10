@@ -146,7 +146,8 @@ class CalibrationWindowDefersToTheStation(unittest.TestCase):
     def test_a_station_owned_channel_has_no_local_zero_or_capture(self):
         from PyQt6 import QtWidgets
         import calibration_gui as CG
-        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        # On the class: the window is deleted in a cleanup, after this method returns.
+        type(self).app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         path = Path(d.name) / "cal.json"
@@ -172,7 +173,7 @@ class CalibrationWindowDefersToTheStation(unittest.TestCase):
         win._select_sensor(C.SENSOR_BY_CHANNEL["ch1"])
         win.set_station(None)                            # the station let it go: local again
         self.assertTrue(win.capture_zero_btn.isEnabled())
-        app.processEvents()
+        self.app.processEvents()
 
 
 if __name__ == "__main__":

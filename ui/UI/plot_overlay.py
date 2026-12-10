@@ -1,5 +1,5 @@
 """The boxes the main window shows over a plot whose calibrated values are
-hidden: "No sensor / fault" (sensor_fault.py), "50 kg cell not fitted" and
+hidden: "No sensor / fault" (sensor_fault.py), "50 kg cell not calibrated" and
 "1000 kg cell not calibrated". Show raw always plots the raw channel instead,
 so the wiring can be checked."""
 from __future__ import annotations
@@ -19,13 +19,13 @@ PLOT_CHANNELS = {"kg50": ("ch0", "ch0 volts"), "kg1000": ("ch1", "ch1 volts"), "
 
 @dataclass(frozen=True)
 class PlotMessage:
-    kind: str       # fault | not_fitted | not_calibrated
+    kind: str       # fault | not_calibrated
     title: str
     detail: str
 
     @property
     def badge(self) -> tuple[str, str]:
-        return {"fault": ("FAULT", "danger"), "not_fitted": ("NOT FITTED", "muted"),
+        return {"fault": ("FAULT", "danger"),
                 "not_calibrated": ("NOT CALIBRATED", "warn")}[self.kind]
 
 
@@ -42,9 +42,9 @@ def plot_message(key: str, *, faults: dict, cal_valid: Optional[dict], kg50_abse
                            f"{why}. No {'psi' if key == 'psi' else 'kg'} values are recorded or sent to the "
                            f"ground station until it reads clean for {F.RECOVER_S:g} s. Show raw plots its {raw}.")
     if key == "kg50" and kg50_absent:
-        return PlotMessage("not_fitted", "50 kg cell not fitted",
-                           "No 50 kg (ch0) calibration loaded. If the cell is fitted, calibrate it under "
-                           "Calibration; Show raw plots its ch0 volts.")
+        return PlotMessage("not_calibrated", "50 kg cell not calibrated",
+                           "No 50 kg (ch0) calibration loaded. Calibrate it under Calibration; Show raw "
+                           "plots its ch0 volts.")
     if key == "kg1000" and cal_valid is not None and not cal_valid.get("ch1"):
         return PlotMessage("not_calibrated", "1000 kg cell not calibrated",
                            "No 1000 kg (ch1) calibration loaded. Calibrate it under Calibration; Show raw "

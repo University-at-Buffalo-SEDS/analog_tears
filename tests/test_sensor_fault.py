@@ -203,6 +203,28 @@ class Health(unittest.TestCase):
         events, t = self.feed(h, 0.2, t0=t)
         self.assertEqual([(e.channel, e.kind) for e in events], [("ch1", "end")])
 
+    def test_a_short_break_is_counted_without_a_fault(self):
+        h = F.SensorHealth()
+        events, t = self.feed(h, 1.5)
+        self.assertEqual((events, h.breaks), ([], {"ch0": 0, "ch1": 0}))
+        events, t = self.feed(h, 0.05, ch1_code=0, t0=t)
+        self.assertEqual([(e.channel, e.kind, e.reason) for e in events], [("ch1", "break", "railed")])
+        self.assertIn("check the lead", events[0].text)
+        self.assertFalse(h.faulted("ch1"))
+        # Contact bounce within a second of it is the same break.
+        _, t = self.feed(h, 0.3, t0=t)
+        events, t = self.feed(h, 0.05, ch1_code=0, t0=t)
+        self.assertEqual((events, h.breaks), ([], {"ch0": 0, "ch1": 1}))
+        _, t = self.feed(h, 1.5, t0=t)
+        self.feed(h, 0.05, ch1_code=0, t0=t)
+        self.assertEqual(h.breaks, {"ch0": 0, "ch1": 2})
+
+    def test_a_cell_unplugged_from_the_start_is_no_break(self):
+        h = F.SensorHealth()
+        _, t = self.feed(h, 2.0, ch0_code=0xFFFFFF)
+        self.feed(h, 2.0, t0=t)
+        self.assertEqual(h.breaks, {"ch0": 0, "ch1": 0})
+
     def test_floating_pt_faults_while_idle(self):
         h = F.SensorHealth()
         rng = random.Random(1)

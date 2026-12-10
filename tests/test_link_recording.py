@@ -81,6 +81,7 @@ class Rows(unittest.TestCase):
         s0 = L.Sample(1_764_000_000_123_456, True, 42, 7, 0, 0, 1e-4, 1500)
         s1 = L.Sample(1_764_000_000_125_000, False, 43, 7, 1, 1, 2e-4, 1501)
         line0 = rb.line(s0, float("nan"), 840.5, 2, 3)
+        rb.mcu_temp_c, rb.adc_temp_c = 31.54, -2.0
         line1 = rb.line(s1, 31.25, 841.0, 2, 3)
         f0 = dict(zip(R.CSV_COLUMNS, line0.strip().split(",")))
         f1 = dict(zip(R.CSV_COLUMNS, line1.strip().split(",")))
@@ -93,7 +94,10 @@ class Rows(unittest.TestCase):
         self.assertAlmostEqual(float(f1["ch1_v"]), 2e-4)
         self.assertEqual((f1["ad_channel"], f1["block_seq"], f1["pressure_raw"], f1["state"], f1["outputs"]),
                          ("1", "7", "1501", "2", "3"))
-        self.assertEqual(len(R.CSV_COLUMNS), 16)
+        self.assertEqual((f0["mcu_temp_c"], f0["adc_temp_c"]), ("", ""))          # no STATUS yet
+        self.assertEqual((f1["mcu_temp_c"], f1["adc_temp_c"]), ("31.5", "-2.0"))
+        self.assertEqual(len(R.CSV_COLUMNS), 18)
+        self.assertEqual(line0.count(","), 17)
 
 
 class Spooler(unittest.TestCase):

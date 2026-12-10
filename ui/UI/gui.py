@@ -176,11 +176,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_status_mono: Optional[float] = None
         self._cal_window = None
         # No calibrated 50 kg cell: the GS stream says kg50_absent and the 50 kg
-        # plot shows "not fitted". From the worker's calibration_channels.
+        # plot shows "not calibrated". From the worker's calibration_channels.
         self._kg50_absent = False
         self._cal_valid: Optional[dict] = None
         # Per-channel fault state from the worker (sensor_fault.SensorHealth.snapshot()).
         self._faults: dict = {}
+        # Load cell signal breaks (SensorHealth.breaks) and how many of them the
+        # operator has cleared by clicking the badge.
+        self._breaks: dict = {}
+        self._breaks_seen: dict = {}
         self._pt_needs_zero = False
         self._msgs: dict = {}
         cap = int(history)
@@ -347,6 +351,7 @@ class MainWindow(QtWidgets.QMainWindow):
             name_lbl = label(name.upper(), "metricLabel")
             name_lbl.setStyleSheet(f"color: {colour};")
             badge = label("—", badge="muted")
+            badge.mousePressEvent = lambda _ev, k=key: self.clear_breaks(k)
             head.addWidget(name_lbl)
             head.addStretch(1)
             head.addWidget(badge)
@@ -395,7 +400,7 @@ class MainWindow(QtWidgets.QMainWindow):
             c.setClipToView(True)
         self.p_kg50.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
         self.p_load.addLine(y=0, pen=pg.mkPen(T.BORDER, width=1))
-        # "No sensor / fault", "not fitted" or "not calibrated" over a plot
+        # "No sensor / fault" or "not calibrated" over a plot
         # whose calibrated values are hidden (plot_overlay.py).
         self.overlays = {"kg50": PO.PlotOverlay(self.p_kg50), "kg1000": PO.PlotOverlay(self.p_load),
                          "psi": PO.PlotOverlay(self.p_psi)}
@@ -690,6 +695,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._append("pt_v", x, np.asarray(b["iadc"], dtype=float) * PT_V_PER_COUNT)
         if "faults" in b:
             self._faults = b["faults"]
+        if "breaks" in b:
+            self._breaks = b["breaks"]
         self._dirty = True
 
     def _append(self, key: str, x: np.ndarray, y: np.ndarray) -> None:
@@ -965,8 +972,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_health(self) -> None:
         """Per-sensor badge: OK, NO DATA (nothing for STALE_S while other
         channels arrive), FAULT / RAILED (sensor_fault.py: no sensor), RAILED
-        (this reading clipped), NOT CALIBRATED / INVALID, NOT FITTED (no 50 kg
-        calibration), NEEDS ZERO (PT never zeroed) or OFF (PT role off)."""
+        (this reading clipped), BREAK xN (a load cell's signal broke off
+        and came back; stays until the badge is clicked), NOT CALIBRATED /
+        INVALID, NEEDS ZERO (PT never zeroed) or OFF (PT role off)."""
         lasts = [s.last() for s in self._series.values()]
         newest = max((x[0] for x in lasts if x is not None), default=None)
         cal = self._cal_valid or {}
@@ -987,9 +995,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 text, tone, tip = "RAILED" if railed else "FAULT", "danger", msg.title + ": " + msg.detail
             elif is_ad and abs(raw[1]) >= AD_RAIL_V:
                 text, tone, tip = "RAILED", "danger", "AD7193 input at its limit: cell unplugged or overloaded"
+            elif (broke := self._new_breaks(key)) > 0:
+                text, tone = f"BREAK ×{broke}", "danger"
+                tip = "The signal broke off and came back: check the lead and connector. Click to clear."
             elif msg is not None:
                 text, tone = msg.badge
-                tip = msg.title + (" (GS stream: kg50_absent)" if msg.kind == "not_fitted" else "")
+                tip = msg.title + (" (GS stream: kg50_absent)" if key == "kg50" else "")
             elif self._cal_valid is not None and not cal.get(ch):
                 text, tone, tip = "NOT CALIBRATED", "warn", f"No {ch} calibration loaded"
             elif key == "psi" and self._pt_needs_zero:
@@ -1001,6 +1012,15 @@ class MainWindow(QtWidgets.QMainWindow):
             if badge.text() != text:
                 self._set_badge(badge, text, tone)
             badge.setToolTip(tip)
+
+    def _new_breaks(self, key: str) -> int:
+        ch = PO.PLOT_CHANNELS[key][0]
+        return self._breaks.get(ch, 0) - self._breaks_seen.get(ch, 0)
+
+    def clear_breaks(self, key: str) -> None:
+        ch = PO.PLOT_CHANNELS[key][0]
+        self._breaks_seen[ch] = self._breaks.get(ch, 0)
+        self._update_health()
 
     def set_kg50_absent(self, absent: bool) -> None:
         if bool(absent) == self._kg50_absent:

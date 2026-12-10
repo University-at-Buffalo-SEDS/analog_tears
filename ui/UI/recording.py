@@ -28,6 +28,7 @@ from typing import Callable, Optional
 CSV_COLUMNS = [
     "utc_iso", "utc_epoch_s", "time_synced", "time_source", "board_us", "block_seq", "ad_channel",
     "ch0_v", "ch1_v", "kg1000_kg", "kg50_kg", "load_kg", "pressure_raw", "pressure_psi", "state", "outputs",
+    "mcu_temp_c", "adc_temp_c",
 ]
 CSV_HEADER_LINE = ",".join(CSV_COLUMNS) + "\n"
 
@@ -49,6 +50,9 @@ class RowBuilder:
     def __init__(self) -> None:
         self.ch0_v: Optional[float] = None
         self.ch1_v: Optional[float] = None
+        # STM32 and AD7193 chip temperatures of the newest STATUS (None: not known).
+        self.mcu_temp_c: Optional[float] = None
+        self.adc_temp_c: Optional[float] = None
 
     def line(self, s, load_kg: float, psi: float, state: int, outputs: int,
              kg1000: float = math.nan, kg50: float = math.nan, time_source: str = "local") -> str:
@@ -63,6 +67,7 @@ class RowBuilder:
             utc_iso(s.utc_us), f"{s.utc_us / 1e6:.6f}", "1" if s.synced else "0", time_source, str(s.board_us),
             str(s.block_seq), str(s.channel), _f(self.ch0_v, ".9e"), _f(self.ch1_v, ".9e"),
             _f(kg1000, ".4f"), _f(kg50, ".4f"), _f(load_kg, ".4f"), "" if s.iadc is None else str(s.iadc), _f(psi, ".3f"), str(state), str(outputs),
+            _f(self.mcu_temp_c, ".1f"), _f(self.adc_temp_c, ".1f"),
         )) + "\n"
 
 

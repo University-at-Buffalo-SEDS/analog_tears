@@ -15,7 +15,7 @@ sys.path.insert(1, str(ROOT / "tests"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PyQt6 import QtWidgets
+    from PyQt6 import QtCore, QtTest, QtWidgets
     import pyqtgraph  # noqa: F401
 except ImportError:  # pragma: no cover
     QtWidgets = None
@@ -96,7 +96,7 @@ class EndToEnd(unittest.TestCase):
         lines = csv_path.read_text().splitlines()
         self.assertEqual(lines[0].split(","), ["utc_iso", "utc_epoch_s", "time_synced", "time_source", "board_us", "block_seq",
                                               "ad_channel", "ch0_v", "ch1_v", "kg1000_kg", "kg50_kg", "load_kg", "pressure_raw",
-                                              "pressure_psi", "state", "outputs"])
+                                              "pressure_psi", "state", "outputs", "mcu_temp_c", "adc_temp_c"])
         self.assertGreater(len(lines), 500)
         last = dict(zip(lines[0].split(","), lines[-1].split(",")))
         self.assertEqual(last["state"], "1")
@@ -352,7 +352,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn(">kg<", win.p_kg50.getAxis("left").labelText)
         self.assertEqual(win.kg50_cur.title.text(), "NOW (KG)")
 
-    def test_kg50_absent_shows_not_fitted(self):
+    def test_kg50_absent_shows_not_calibrated(self):
         win = self.win
         # The fixture calibration has no ch0: the GS stream would say kg50_absent.
         self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
@@ -360,12 +360,12 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(self.pump(3, lambda: win._kg50_absent and win._series["ch0_raw"].n > 100))
         self.pump(0.2)
         self.assertTrue(win.kg50_overlay.isVisible())
-        self.assertIn("50 kg cell not fitted", win.kg50_overlay_text.toPlainText())
+        self.assertIn("50 kg cell not calibrated", win.kg50_overlay_text.toPlainText())
         self.assertFalse(win.c_ch0.isVisible())
         self.assertEqual(len(win.c_ch0.yData if win.c_ch0.yData is not None else []), 0)
         for m in (win.kg50_cur, win.kg50_max, win.kg50_min):
             self.assertEqual(m.value.text(), "—")
-        self.assertEqual(win.kg50_badge.text(), "NOT FITTED")
+        self.assertEqual(win.kg50_badge.text(), "NOT CALIBRATED")
         self.assertEqual(win.load_badge.text(), "OK")             # the 1000 kg cell is unaffected
         self.assertNotEqual(win.load_cur.value.text(), "—")
         self.assertIn("50 kg: none", win.calib_channels_lbl.text())
@@ -392,6 +392,7 @@ class EndToEnd(unittest.TestCase):
         win = self.win
         self.assertTrue(self.pump(5, lambda: win.link_badge.text() == "LIVE"))
         self.calibrate_kg50()
+        self.pump(1.5)                                         # clean for over a second first
         self.worker.radio.sim.rail_channel(1, 0)
         self.assertTrue(self.pump(4, lambda: win.overlays["kg1000"].isVisible()))
         msg = win.overlays["kg1000"].message
@@ -416,8 +417,14 @@ class EndToEnd(unittest.TestCase):
         # Released: clean for 1 s clears it.
         self.worker.radio.sim.rail_channel(1, None)
         self.assertTrue(self.pump(4, lambda: not win.overlays["kg1000"].isVisible()))
-        self.assertTrue(self.pump(2, lambda: win.load_badge.text() == "OK"))
+        # The break stays on the badge until it is clicked; the readings are back.
+        self.assertTrue(self.pump(2, lambda: win.load_badge.text() == "BREAK ×1"))
         self.assertNotEqual(win.load_cur.value.text(), "—")
+        self.pump(0.5)
+        self.assertEqual(win.load_badge.text(), "BREAK ×1")
+        self.assertEqual(win.kg50_badge.text(), "OK")
+        QtTest.QTest.mouseClick(win.load_badge, QtCore.Qt.MouseButton.LeftButton)
+        self.assertEqual(win.load_badge.text(), "OK")
 
     def test_floating_pt_shows_no_sensor_fault(self):
         win = self.win

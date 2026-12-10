@@ -555,6 +555,7 @@ class RadioWorker(QtCore.QThread):
                                 st = ev.value
                                 self._local_t0(st)
                                 self._state, self._outputs = st.state, st.outputs
+                                self._rows.mcu_temp_c, self._rows.adc_temp_c = st.mcu_temp_c, st.adc_temp_c
                                 self.launch.on_state(st.state)
                                 self._reconcile_tank_pt(st)
                                 self.board_status.emit(st)
@@ -803,6 +804,7 @@ class RadioWorker(QtCore.QThread):
             batch["ch0_kg"].append(kg50)
             batch["psi"].append(psi)
         batch["faults"] = health.snapshot()
+        batch["breaks"] = dict(health.breaks)
         self.launch.add_lines(lines_for_launch)
         if live and self._gs is not None:
             self._gs.queue_samples(live)
@@ -810,8 +812,9 @@ class RadioWorker(QtCore.QThread):
             self._spooler.enqueue_lines(lines_for_log)
 
     def _on_sensor_fault(self, ev: "sensor_fault.Transition") -> None:
-        """A channel went into fault or recovered: event log and footer."""
-        self._log_event("warning" if ev.kind == "start" else "info", f"sensor_fault_{ev.kind}", ev.text,
+        """A channel went into fault or recovered, or its signal broke briefly:
+        event log and footer."""
+        self._log_event("info" if ev.kind == "end" else "warning", f"sensor_fault_{ev.kind}", ev.text,
                         extra={"channel": ev.channel, "reason": ev.reason, "board_us": ev.board_us})
         self.status.emit(ev.text)
 

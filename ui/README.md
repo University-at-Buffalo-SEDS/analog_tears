@@ -86,7 +86,8 @@ mode; raw volts are shown in mV and recorded in V. A badge over each readout
 group gives that sensor's health: **OK**, **NO DATA** (nothing on its channel
 for 2 s while others arrive), **FAULT** / **RAILED** (the channel is in fault,
 see below; RAILED when the AD7193 input sits at full scale), **RAILED** also
-for a single reading at the rail, **NOT CALIBRATED**, **NEEDS ZERO** (the PT
+for a single reading at the rail, **BREAK ×N** (a load cell's signal broke off
+N times and came back, see below), **NOT CALIBRATED**, **NEEDS ZERO** (the PT
 calibration was never zeroed at ambient, below), **INVALID** (no calibrated
 value, e.g. the 1000 kg load while the 50 kg cell is stale) or **OFF** (PT
 role Off).
@@ -113,6 +114,11 @@ calibrated value either, before the fault qualifies. Start and end of every
 fault are in the event log (`sensor_fault_start` / `sensor_fault_end`, with
 channel and reason) and the footer.
 
+A loose lead often opens for less than the 0.5 s a fault needs. Each time a load
+cell that read clean for 1 s has a bad reading counts as one **break**: it goes
+to the event log (`sensor_fault_break`) and the badge shows **BREAK ×N** until
+it is clicked.
+
 **Hardware note (J4 PT_IN):** the PT input has no pull-down, so with the PT
 unplugged PA0 floats (the bench read 1284–1419 counts, ~728 psi). The noise
 check catches that; the next board revision should add a pull-down (for
@@ -121,7 +127,7 @@ example 100 kΩ from PT_IN to GND, a suggestion only), so an open input reads
 
 With no 50 kg calibration loaded (the GS stream then says `kg50_absent` and
 `load_kg` is the 1000 kg cell alone) the 50 kg plot shows **50 kg cell not
-fitted** instead of a curve and its readouts show "—". Show raw still plots
+calibrated** instead of a curve and its readouts show "—". Show raw still plots
 its ch0 volts, so a fitted but uncalibrated cell can be checked before
 calibrating it. Without a 1000 kg calibration the 1000 kg plot likewise shows
 **1000 kg cell not calibrated**. A fault (above) takes precedence over both.
@@ -175,6 +181,7 @@ One row per AD7193 conversion (≈600/s at FS 2).
 | `pressure_psi` | calibrated pressure (empty when uncalibrated or the PT is in fault) |
 | `state` | board state: 0 idle, 1 firing, 2 pilot open, 3 pilot closed, 4 complete |
 | `outputs` | read-back outputs bit mask: 1 igniter, 2 pilot, 4 tanks, 8 spare |
+| `mcu_temp_c`, `adc_temp_c` | STM32 and AD7193 chip temperature, °C, from the newest STATUS (empty when unknown) |
 
 ## Calibration
 
@@ -252,7 +259,7 @@ fields are kept up to date for older tools.
 | `main.py` | entry point and `RadioWorker` (port, radio check, decoding, commands, time sync, recording) |
 | `gui.py` | main window |
 | `sensor_fault.py` | per-channel fault detection (load-cell rail / ERR, PT range and noise, hysteresis), the PT zero check |
-| `plot_overlay.py` | the "no sensor / fault", "not fitted" and "not calibrated" boxes over the plots |
+| `plot_overlay.py` | the "no sensor / fault", "not calibrated" boxes over the plots |
 | `calibration_gui.py` | calibration window |
 | `theme.py` | GS design tokens, Qt stylesheet, plot theme |
 | `htfp_protocol.py` | framing, block/STATUS/ACK/HELLO decoding, command encoding |
