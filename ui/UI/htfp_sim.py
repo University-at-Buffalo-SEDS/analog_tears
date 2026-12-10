@@ -367,7 +367,7 @@ class SimBoard:
             self._send_status(now)
             self._next_status_t = now + 0.2
         if now >= self._next_hello_t:
-            self._send(P.T_HELLO, encode_hello(2, 1, self.radio_result, 115200, self.profile))
+            self._send(P.T_HELLO, encode_hello(2, 4, self.radio_result, 115200, self.profile))
             self._next_hello_t = now + 10.0
 
     # As the firmware (HTFP_SYNC_STALE_US in firmware/Core/Inc/htfp_logic.h).
