@@ -231,6 +231,19 @@ _STATUS = struct.Struct("<BBBBQqIIHhhHIIIHHHHHBB")
 assert _STATUS.size == 60
 
 
+# Firmware up to 2.4 stretched its battery reading by an old trim (x 14 / 13.2,
+# - 0.1 V), which reads about 0.7 V too high (measured at the stand, 2026-12-10).
+BATTERY_OLD_GAIN = 14.0 / 13.2
+BATTERY_OLD_OFFSET = -0.1
+
+
+def battery_volts(reported: float, firmware: "tuple[int, int] | None") -> float:
+    """The battery voltage without that trim. firmware None: not known yet, old."""
+    if reported <= 0 or (firmware is not None and firmware >= (2, 5)):
+        return reported
+    return max(0.0, (reported - BATTERY_OLD_OFFSET) / BATTERY_OLD_GAIN)
+
+
 def decode_status(payload: bytes) -> Status:
     f = list(_STATUS.unpack_from(payload, 0))
     temp = lambda raw: None if raw == TEMP_UNKNOWN else raw / 10.0  # noqa: E731

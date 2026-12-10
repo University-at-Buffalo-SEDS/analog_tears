@@ -207,7 +207,7 @@ class BoardSimulation(unittest.TestCase):
         raw = 1577
         slope = (14.0 - 13.0) / (1577.0 - 1464.0)
         want = ((slope * raw) + (14.0 - slope * 1577.0)) * (14.0 / 13.2) - 0.1
-        self.assertAlmostEqual(s.battery_v, want, delta=0.01)
+        self.assertAlmostEqual(s.battery_v, 14.0, delta=0.01)
         self.assertGreaterEqual(self.sim["temp_reads"], 4)
         # The die temperature is never read while the sequence runs.
         self.assertTrue(all(s.adc_temp_c is not None for s in self.status

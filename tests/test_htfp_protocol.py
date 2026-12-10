@@ -109,5 +109,14 @@ class Messages(unittest.TestCase):
         self.assertAlmostEqual(P.ad_code_to_volts(0x800000 + 0x400000), -0.5 * 3.3 / 128)
 
 
+
+class Battery(unittest.TestCase):
+    def test_the_old_trim_is_taken_out_up_to_firmware_2_4(self):
+        for fw in (None, (2, 1), (2, 4)):
+            self.assertAlmostEqual(P.battery_volts(14.0, fw), 13.294, places=3)
+        self.assertEqual(P.battery_volts(14.0, (2, 5)), 14.0)
+        self.assertEqual(P.battery_volts(0.0, None), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -812,7 +812,9 @@ class MainWindow(QtWidgets.QMainWindow):
         for c, pill in self.output_pills.items():
             self._set_badge(pill, f"{c} · {OUTPUT_NAMES[c]}", "on" if st.output_on(c) else "muted")
         m = self.metrics
-        m["batt"].set(f"{st.battery_v:.2f} V", "ok" if st.battery_v >= 11.0 else "warn")
+        h = self._hello
+        volts = P.battery_volts(st.battery_v, (h.fw_major, h.fw_minor) if h is not None else None)
+        m["batt"].set(f"{volts:.2f} V", "ok" if volts >= 11.0 else "warn")
         m["mcu_t"].set(_f(st.mcu_temp_c, ".1f", "°C"))
         m["adc_t"].set(_f(st.adc_temp_c, ".1f", "°C"))
         m["vdda"].set(f"{st.vdda_v:.3f} V")

@@ -25,13 +25,11 @@ extern SPI_HandleTypeDef hspi1;
  * period (a railed reference fails it every time). */
 #define AD_TEMP_RETRY_MS 60000u
 
-/* Battery divider calibration (unchanged from the old firmware):
- * ADC 1577 -> 14 V, ADC 1464 -> 13 V, then a gain and offset trim. */
+/* Battery divider calibration: ADC 1577 -> 14 V, ADC 1464 -> 13 V. Up to 2.4
+ * a gain and offset trim followed, which read about 0.7 V too high. */
 #define BATTERY_AVG_SAMPLES 32u
 #define BATTERY_SLOPE ((14.0f - 13.0f) / (1577.0f - 1464.0f))
 #define BATTERY_OFFSET (14.0f - (BATTERY_SLOPE * 1577.0f))
-#define BATTERY_GAIN_TRIM (14.0f / 13.2f)
-#define BATTERY_OFFSET_TRIM (-0.1f)
 
 /* STM32F103 internal sensors (datasheet typicals). */
 #define VREFINT_V 1.20f
@@ -284,7 +282,7 @@ static void battery_poll(void)
     g_batt_accum += HAL_ADC_GetValue(&hadc2);
     if (++g_batt_count >= BATTERY_AVG_SAMPLES) {
       const float raw = (float)g_batt_accum / (float)BATTERY_AVG_SAMPLES;
-      float v = ((BATTERY_SLOPE * raw) + BATTERY_OFFSET) * BATTERY_GAIN_TRIM + BATTERY_OFFSET_TRIM;
+      const float v = (BATTERY_SLOPE * raw) + BATTERY_OFFSET;
       g_battery_v = v < 0.0f ? 0.0f : v;
       g_batt_accum = 0;
       g_batt_count = 0;
