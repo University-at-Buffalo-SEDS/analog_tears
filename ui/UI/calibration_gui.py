@@ -262,8 +262,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.station: Optional[dict] = None
         # The station calibration each load cell's shown values started from.
         self.station_base: dict[str, Optional[dict]] = {}
-        # The last re-zero of each cell: (zero before, zero set).
-        self._rezeroed: dict[str, tuple[Optional[float], float]] = {}
+        # The last re-zero of each cell: (the channel before, the zero set).
+        self._rezeroed: dict[str, tuple[dict, float]] = {}
         self.in_use = False              # the station depends on this HTFP now: all read-only
         self._build()
         self._load(initial=True)
@@ -509,7 +509,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         zr = QtWidgets.QHBoxLayout()
         zr.setSpacing(8)
         self.rezero_btn = button("Re-zero…", "accent")
-        self.rezero_btn.setToolTip("Nothing on the cell: the reading now becomes 0. The slope and the points stay.")
+        self.rezero_btn.setToolTip("Nothing on the cell: the reading now becomes 0. The whole curve moves, "
+                                   "so the slope stays.")
         self.rezero_btn.clicked.connect(self._rezero)
         self.undo_zero_btn = button("Undo re-zero")
         self.undo_zero_btn.clicked.connect(self._undo_rezero)
@@ -1004,11 +1005,9 @@ class CalibrationWindow(QtWidgets.QWidget):
             return "Save or discard the changes first."
         return ""
 
-    def _save_zero(self, zero: Optional[float]) -> bool:
-        """Save this cell with another zero, everything else as it is."""
-        ch = copy.deepcopy(C.get_channel(self.cfg, self.key))
-        ch["zero_raw"] = zero
-        self.cfg["extra_channels"][self.key] = ch
+    def _save_whole(self, ch: dict) -> bool:
+        """Save this cell's channel at once."""
+        self.cfg["extra_channels"][self.key] = copy.deepcopy(ch)
         self._mark_dirty()
         self._save()
         if self.key in self.dirty_channels:      # refused: the reason is shown, nothing stays half done
@@ -1037,18 +1036,23 @@ class CalibrationWindow(QtWidgets.QWidget):
             if key != self.key or self._rezero_blocked():
                 self.set_status("Not re-zeroed: the calibration changed during the measurement. Try again.", "warn")
                 return
-            now, old = C.evaluate(ch, summary.mean), ch.get("zero_raw")
+            now, old = C.evaluate(ch, summary.mean), copy.deepcopy(ch)
+            try:
+                new = C.rezeroed(ch, summary.mean)
+            except ValueError as e:
+                self.set_status(f"Not re-zeroed: {e}.", "warn")
+                return
             if not _confirm(self, f"Re-zero the {self.sensor.label}?",
                             f"It reads {now:+.3f} {self.sensor.expected_unit} now. This becomes 0.\n\n"
                             "Nothing may hang or press on it, except what should not be weighed. "
-                            "The slope and the points stay."):
+                            "The curve moves as a whole: a change in voltage gives the same change in kg as before."):
                 self.set_status("Not re-zeroed.", "info")
                 return
             # The station may have sent another calibration while the question was open.
-            if self._rezero_blocked() or not C.same_channel(ch, C.get_channel(self.cfg, key)):
+            if self._rezero_blocked() or not C.same_channel(old, C.get_channel(self.cfg, key)):
                 self.set_status("Not re-zeroed: the calibration changed meanwhile. Try again.", "warn")
                 return
-            if self._save_zero(float(summary.mean)):
+            if self._save_whole(new):
                 self._rezeroed[key] = (old, float(summary.mean))
                 self._refresh()
                 self.set_status(f"{self.sensor.label} re-zeroed: {now:+.3f} {self.sensor.expected_unit} is now 0. "
@@ -1061,7 +1065,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         last = self._rezeroed.get(self.key)
         if last is None or self.capture_busy or self._rezero_blocked() or not self._zero_is(last[1]):
             return
-        if self._save_zero(last[0]):
+        if self._save_whole(last[0]):
             self._rezeroed.pop(self.key, None)
             self._refresh()
             self.set_status(f"{self.sensor.label}: the zero from before is back.", "ok")
@@ -1217,7 +1221,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.rezero_btn.setEnabled(not busy and not why)
         self.undo_zero_btn.setVisible(cell and last is not None and self._zero_is(last[1]))
         self.undo_zero_btn.setEnabled(not busy and not why)
-        self.rezero_lbl.setText((why or "Sets only the zero, with nothing on the cell.") if cell else "")
+        self.rezero_lbl.setText((why or "Moves the curve so that the empty cell reads 0. The slope stays.") if cell else "")
         rev = (self.station or {}).get("revision")
         shared = self.key in C.SYNCED and self.station_channel() is not None
         self.station_lbl.setVisible(owned or shared or self.in_use)

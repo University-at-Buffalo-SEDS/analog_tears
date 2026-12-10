@@ -82,6 +82,32 @@ class Files(unittest.TestCase):
         self.assertFalse(C.mark_sync(self.path, "ch0", None, first))
         self.assertIn("ch0", C.pending_sync(C.load_file(self.path)))
 
+    def test_re_zero_moves_the_whole_curve(self):
+        poly = {"linear": {"m": None, "b": None}, "zero_raw": 1e-4, "points": [{"expected": 5.0, "raw": 2.6e-3}],
+                "fit": {"type": "poly2", "a": 40000.0, "b": 1900.0, "c": 0.3, "d": None, "e": None, "x0": 5e-5}}
+        no_zero = {**cell(2000.0), "zero_raw": None, "linear": {"m": 2000.0, "b": -0.7}}
+        for name, ch in (("linear", cell(2000.0)), ("curved", poly), ("never zeroed", no_zero),
+                         ("curved, never zeroed", {**poly, "zero_raw": None})):
+            with self.subTest(name):
+                was = json.dumps(ch)
+                new = C.rezeroed(ch, 7e-4)
+                self.assertEqual(json.dumps(ch), was)
+                self.assertAlmostEqual(C.evaluate(new, 7e-4), 0.0, places=9)
+                d = new["points"][0]["raw"] - ch["points"][0]["raw"]
+                for v in (0.0, 1e-3, 5e-3, 2e-2):                # the same volts above zero, the same kg
+                    old_zero = 7e-4 - d
+                    self.assertAlmostEqual(C.evaluate(new, 7e-4 + v),
+                                           C.evaluate(ch, old_zero + v) - C.evaluate(ch, old_zero), places=6)
+        # A fit made again after it keeps the slope.
+        cfg = C.default_calibration()
+        cfg["extra_channels"]["ch0"] = {**cell(2000.0), "points": [{"expected": k, "raw": k / 2000 + 1e-4}
+                                                                   for k in (10.0, 20.0, 40.0)], "zero_raw": 1e-4}
+        C.refresh_fit(cfg, "ch0", "linear")
+        cfg["extra_channels"]["ch0"] = C.rezeroed(cfg["extra_channels"]["ch0"], 9e-4)
+        C.refresh_fit(cfg, "ch0", "linear")
+        self.assertAlmostEqual(cfg["extra_channels"]["ch0"]["linear"]["m"], 2000.0, places=4)
+        self.assertAlmostEqual(C.evaluate(cfg["extra_channels"]["ch0"], 9e-4), 0.0, places=6)
+
     def test_the_pt_and_older_files_are_never_sent(self):
         self.save("iadc", cell(0.5, 380.0))
         self.assertEqual(self.state(station(1)), {})
@@ -270,7 +296,7 @@ class EndToEnd(unittest.TestCase):
         there = self.gs.htfp_cal["channels"]["htfp_kg50"]
         self.assertAlmostEqual(there["zero_raw"], before["zero_raw"] + 0.0002, places=9)
         self.assertAlmostEqual(there["linear"]["m"], before["linear"]["m"])
-        self.assertTrue(C.same_channel({**there, "zero_raw": None}, {**before, "zero_raw": None}))
+        self.assertAlmostEqual(there["points"][0]["raw"], before["points"][0]["raw"] + 0.0002, places=8)
         self.assertAlmostEqual(self.w._cal.ch0(before["zero_raw"] + 0.0002), 0.0, places=3)
         self.until(lambda: not win.undo_zero_btn.isHidden())
         win.undo_zero_btn.click()

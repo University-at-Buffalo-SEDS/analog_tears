@@ -883,6 +883,39 @@ def set_zero_raw(cfg: dict, key: str, raw: float, preserve_regression: bool) -> 
     ch["zero_raw"] = float(raw)
 
 
+def rezeroed(ch: dict, raw: float) -> dict:
+    """The channel with its whole curve moved sideways so that `raw` reads 0: a
+    change of the voltage gives the same change in kg as before, also on a
+    curved fit. The points move along, so a later fit or a further point keeps
+    the slope."""
+    out = copy.deepcopy(ch)
+    old = ch.get("zero_raw")
+    if old is None:
+        # No zero so far: where the curve itself reads 0, from `raw` (Newton).
+        old = float(raw)
+        for _ in range(50):
+            h = 1e-6
+            y, slope = eval_base(ch, old), (eval_base(ch, old + h) - eval_base(ch, old - h)) / (2 * h)
+            if not slope or not math.isfinite(slope):
+                raise ValueError("this fit has no zero to move")
+            step = y / slope
+            old -= step
+            if abs(step) < 1e-13:
+                break
+        else:
+            raise ValueError("this fit has no zero to move")
+    d = float(raw) - old
+    out["zero_raw"] = float(raw)
+    for p in out["points"]:
+        p["raw"] += d
+    lin, fit = out["linear"], out.get("fit")
+    if lin.get("m") is not None:
+        lin["b"] = (lin.get("b") or 0.0) - lin["m"] * d
+    if fit and (fit.get("x0") is not None or _poly_coeffs(fit) is not None):
+        fit["x0"] = (fit.get("x0") or 0.0) + d
+    return out
+
+
 def upsert_point(cfg: dict, key: str, expected: float, raw: float, preserve_regression: bool = False) -> None:
     if abs(expected) <= ZERO_TOL:
         set_zero_raw(cfg, key, raw, preserve_regression)
