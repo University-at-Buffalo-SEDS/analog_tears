@@ -126,6 +126,19 @@ class WorkerFollowsTheStation(unittest.TestCase):
         self.assertIsInstance(w._cal.iadc, C.StationChannelPtEval)
 
 
+    def test_the_launch_file_knows_when_the_calibration_changed(self):
+        w = M.RadioWorker(com_port="SIM", calibration_path=self.cal, data_dir=self.data, sim_rate_hz=600)
+        w._reload_calibration()
+        a, b = w._cal, C.Calibration(w._cal.cfg, STATION)
+        w._note_calibration(a, 1_000_000, 1_020_000)
+        w._note_calibration(C.Calibration(a.cfg), 2_000_000, 2_020_000)        # reloaded, the same
+        w._note_calibration(b, 3_000_000, 3_020_000)
+        self.assertEqual([t for t, _ in w._cal_periods], [1_000_000, 3_000_000])
+        w._note_calibration(a, 900_000_000, 900_020_000)                       # long after: only what a file can need
+        self.assertEqual([t for t, _ in w._cal_periods], [3_000_000, 900_000_000])
+        w._note_calibration(a, 5_000, 25_000)                                  # the board restarted
+        self.assertEqual([t for t, _ in w._cal_periods], [5_000])
+
     def test_a_station_re_zero_applies_at_once_and_is_logged(self):
         w = M.RadioWorker(com_port="SIM", calibration_path=self.cal, data_dir=self.data, sim_rate_hz=600)
         w._gs_cfg = G.GsConfig(URL, upload_token="gsu1.stub")

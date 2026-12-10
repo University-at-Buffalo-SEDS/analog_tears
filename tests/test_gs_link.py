@@ -897,6 +897,26 @@ class SdExport(unittest.TestCase):
             self.assertIn("source=station,revision=3,fit=linear,m=210,b=1.5,zero_raw=0.01", text)
             self.assertIn("kg1000_slope=150000", text)                              # the station's, as applied
 
+    def test_each_calibration_of_a_file_is_named_with_its_first_row(self):
+        import calibration as C
+        pt = lambda m: {"linear": {"m": m, "b": 0.0}, "zero_raw": None, "points": [], "fit": None}  # noqa: E731
+        cal = lambda rev, m: C.Calibration(None, {"revision": rev, "channels": {  # noqa: E731
+            "htfp_kg1000": pt(1000.0 + rev), "htfp_kg50": None, "htfp_pt": pt(m)}})
+        a, b, c = cal(1, 200.0), cal(2, 212.0), cal(3, 220.0)
+        with tempfile.TemporaryDirectory() as d:
+            src = self.make_launch_csv(Path(d))                  # board_us 50_000_000 .. 50_005_000
+            lines = lambda p: [l for l in X.export(src, cal=p, pressure_role="chamber").read_text().splitlines()  # noqa: E731
+                               if l.startswith(("# pt-cal", "# calibration"))]
+            got = lines([(1_000_000, a), (50_003_000, b), (60_000_000, c)])
+            self.assertEqual([l.split(",from_uptime_ticks=")[-1] for l in got],
+                             ["50000000", "50003000", "50000000", "50003000"])
+            self.assertIn("kg1000_slope=1001,", got[0])
+            self.assertIn("m=200,", got[2])
+            self.assertIn("revision=2,fit=linear,m=212,", got[3])
+            # Only one applies to the rows: as before.
+            self.assertEqual(lines([(1_000_000, a), (60_000_000, c)]), lines(a))
+            self.assertFalse(any("from_uptime_ticks" in l for l in lines(a)))
+
     def test_tank_off_and_unsynced(self):
         with tempfile.TemporaryDirectory() as d:
             out = X.export(self.make_launch_csv(Path(d), network=False, tank=False), tank_pressure_disabled=True)

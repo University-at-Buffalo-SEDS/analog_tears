@@ -131,6 +131,22 @@ def pt_calibration_line(cal, sensor: str) -> str:
     return "# pt-calibration," + ",".join(keys)
 
 
+def _periods(cal, ticks: list[int]) -> list[tuple[str, object]]:
+    """[(",from_uptime_ticks=N" or "", Calibration)] for the calibrations that
+    apply to at least one row. One calibration: no extra key, as before."""
+    if cal is None:
+        return []
+    if not isinstance(cal, (list, tuple)):
+        return [("", cal)]
+    out = []
+    for i, (since, c) in enumerate(cal):
+        until = cal[i + 1][0] if i + 1 < len(cal) else None
+        mine = [t for t in ticks if (i == 0 or t >= since) and (until is None or t < until)]
+        if mine:
+            out.append((mine[0], c))
+    return [("", out[0][1])] if len(out) == 1 else [(f",from_uptime_ticks={t}", c) for t, c in out]
+
+
 PT_SENSORS = {"ox_tank": "tank_pressure_v", "chamber": "chamber_pressure_v"}
 
 
@@ -142,8 +158,10 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
     calibrated rows (nothing the GS could use). pressure_role ox_tank |
     chamber | off; tank_pressure_disabled=True alone means off. kg50_absent:
     True drops any kg50 rows; None decides from the rows (no calibrated kg50
-    reading at all means absent). cal: the calibration.Calibration in use,
-    instead of cal_cfg."""
+    reading at all means absent). cal, instead of cal_cfg: the
+    calibration.Calibration in use, or [(first board_us, Calibration), ...] when
+    it may have changed: then each one that applies to a row gets its own
+    calibration lines, with from_uptime_ticks=<its first row>."""
     role = pressure_role or ("off" if tank_pressure_disabled else "ox_tank")
     if role not in ("ox_tank", "chamber", "off"):
         raise ValueError(f"pressure_role {role!r}")
@@ -152,16 +170,17 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
     out_dir = Path(out_dir or src.parent)
     out_dir.mkdir(parents=True, exist_ok=True)
     rows: list[str] = []
+    ticks: list[int] = []                # board_us of every row
     seq = 0
-    any_network = any_value = False
+    any_network = False
 
-    def row(ts: int, mono: float, ticks: int, sensor: str, value: Optional[float], code, raw, source: str) -> None:
-        nonlocal seq, any_value
-        any_value |= value is not None
+    def row(ts: int, mono: float, uptime: int, sensor: str, value: Optional[float], code, raw, source: str) -> None:
+        nonlocal seq
         text = "" if value is None else _fmt(value)     # never 0: that is a measured 0
+        ticks.append(uptime)
         rows.append(",".join((str(ts), _fmt(mono, 3), sensor, text, "" if code is None else str(code),
                               "" if raw is None else _fmt(raw, 9), text, source, "", "",
-                              str(ticks), "1000000", str(seq))))
+                              str(uptime), "1000000", str(seq))))
         seq += 1
 
     with open(src, newline="") as f:
@@ -195,11 +214,12 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
                 v = _num(r.get("ch0_v"))
                 if kg is not None:
                     row(ts, mono, board_us, "kg50_v", kg, None if v is None else volts_to_ad_code(v), v, source)
-    if not any_value:
+    if not rows:
         return None
     if kg50_absent is None:
         kg50_absent = not any(",kg50_v," in r for r in rows)
 
+    cals = _periods(cal, ticks)
     fmt = "# seds-sd,format=external,version=1,board=HTFP,tick_hz=1000000"
     if firmware:
         fmt += f",firmware={re.sub(r'[^A-Za-z0-9._-]', '', firmware)}"
@@ -216,15 +236,15 @@ def export(src: Path, *, out_dir: Optional[Path] = None, cal_cfg: Optional[dict]
         "# seds-sd-records,kg1000_v:v=kg:a=code:r=V:c=kg,"
         + ("" if kg50_absent else "kg50_v:v=kg:a=code:r=V:c=kg,")
         + (f"{pt_sensor}:v=psig:a=code:r=V:c=psig," if pt_sensor else "") + "load_kg:v=kg",
-        calibration_line(used_config(cal), None) if cal is not None else
-        calibration_line(cal_cfg, {"ox_tank": "tank", "chamber": "chamber"}.get(role)),
+        *([calibration_line(used_config(c), None) + since for since, c in cals] if cals else
+          [calibration_line(cal_cfg, {"ox_tank": "tank", "chamber": "chamber"}.get(role))]),
         f"# channel=kg1000_v,source_node=HTFP,adc=AD7193,adc_channel=1,raw_units=V,converted_units=kg,sample_rate_hz={rate}",
     ]
     if not kg50_absent:
         header.append(f"# channel=kg50_v,source_node=HTFP,adc=AD7193,adc_channel=0,raw_units=V,"
                       f"converted_units=kg,sample_rate_hz={rate}")
-    if pt_sensor and cal is not None:
-        header.append(pt_calibration_line(cal, pt_sensor))
+    if pt_sensor:
+        header += [pt_calibration_line(c, pt_sensor) + since for since, c in cals]
     if pt_sensor:
         header.append(f"# channel={pt_sensor},source_node=HTFP,adc=STM32_ADC,raw_units=V,converted_units=psig,"
                       f"sample_rate_hz={rate}")

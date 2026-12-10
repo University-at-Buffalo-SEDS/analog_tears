@@ -171,6 +171,9 @@ class RadioWorker(QtCore.QThread):
         # calibrated values are not recorded or sent, the UI shows "No sensor".
         self._health = sensor_fault.SensorHealth()
         self._thrust_step = sensor_fault.ThrustStep()
+        # (first board_us, Calibration) of each calibration applied: the launch
+        # file names the one valid for each row, its pre-roll included.
+        self._cal_periods: list[tuple[int, Calibration]] = []
         self._ch1_bad = False      # the newest ch1 conversion was railed / in error
         self._ch0_bad = False      # the newest ch0 conversion was railed / in error
         self._last_sample_ms: Optional[float] = None
@@ -771,6 +774,8 @@ class RadioWorker(QtCore.QThread):
 
     def _handle_samples(self, samples, batch: dict, block: Optional[P.DataBlock] = None) -> None:
         cal = self._cal
+        if samples:
+            self._note_calibration(cal, samples[0].board_us, samples[-1].board_us)
         rows = self._rows
         state, outputs = self._state, self._outputs
         lines_for_launch = []
@@ -911,6 +916,16 @@ class RadioWorker(QtCore.QThread):
             self._gs.queue_samples(live)
         if lines_for_log:
             self._spooler.enqueue_lines(lines_for_log)
+
+    def _note_calibration(self, cal: Calibration, first_us: int, last_us: int) -> None:
+        p = self._cal_periods
+        if p and last_us < p[-1][0]:
+            p.clear()                            # the board restarted
+        if not p or (p[-1][1].used, p[-1][1].station_revision) != (cal.used, cal.station_revision):
+            p.append((first_us, cal))
+            keep = first_us - int((LaunchRecorder.CAP_S + LaunchRecorder.PRE_ROLL_S + 60) * 1e6)
+            while len(p) > 1 and p[1][0] < keep:
+                p.pop(0)
 
     def _on_sensor_fault(self, ev: "sensor_fault.Transition") -> None:
         """A channel went into fault or recovered, or its signal broke briefly:
@@ -1161,7 +1176,7 @@ class RadioWorker(QtCore.QThread):
 
     def _export_launch_file(self, path: str) -> None:
         try:
-            out = gs_sd_export.export(Path(path), cal=self._cal,
+            out = gs_sd_export.export(Path(path), cal=self._cal_periods or self._cal,
                                       pressure_role=self._pt_role, firmware=self._firmware,
                                       kg50_absent=True if not self._cal.ch0.valid else None)
         except Exception as e:
