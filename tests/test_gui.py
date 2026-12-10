@@ -51,6 +51,7 @@ class EndToEnd(unittest.TestCase):
 
         class Gs:
             clock = G.NetworkClock()
+            control = G.control.StationControl()
             status, tank_pressure_source, tls, calibration_revision = {"ok": True, "label": ""}, None, G.TlsOptions(), None
         now = time.time() * 1000
         for _ in range(5):
