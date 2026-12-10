@@ -1090,14 +1090,14 @@ class MainWindow(QtWidgets.QMainWindow):
             "here is sent to the station, one calibrated there comes here, both without a restart.")
         for k, (box, text, mine, theirs, name) in self.sync_rows.items():
             conflict, offer = sync.get(k) == "conflict", k in (valid.get("offer") or ())
-            box.setVisible(conflict or offer)
+            refused = valid.get("refused") if sync.get(k) == "send" else None
+            box.setVisible(bool(conflict or offer or refused))
             theirs.setVisible(conflict)
-            mine.setText("Use this app's" if conflict else "Send to the station")
+            mine.setText("Use this app's" if conflict else "Send again" if refused else "Send to the station")
             text.setText(f"{name}: calibrated here and at the station since they last matched. "
                          "The station's is used until you choose." if conflict else
+                         f"{name}: the station did not take this calibration: {refused}" if refused else
                          f"{name}: the station has no calibration for it. This app has one.")
-        if valid.get("refused"):
-            self.calib_status_lbl.setText(f"The station refused the calibration: {valid['refused']}")
         self._pt_needs_zero = bool(valid.get("pt_needs_zero"))
         self.pt_zero_warn_lbl.setVisible(self._pt_needs_zero)
         self.set_kg50_absent(not valid.get("ch0"))

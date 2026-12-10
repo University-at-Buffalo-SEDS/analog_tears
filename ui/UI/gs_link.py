@@ -132,6 +132,8 @@ HTFP_CAL_ROUTE = "/api/ingest/live/HTFP/calibration"
 HTFP_CAL_REVISION_KEY = "htfp_calibration_revision"
 # A calibration made on the HTFP is sent to the same route.
 HTFP_CAL_UPLOAD_FEATURE = "htfp_calibration_upload"
+# Such a station stores nothing (409) when its calibration moved on meanwhile.
+HTFP_CAL_STRICT_FEATURE = "htfp_calibration_upload_strict"
 FIRE_WINDOW_MS = 20_000.0        # no calibration is sent in the countdown and this long after T0
 HTFP_CAL_RETRY_MS = 5000.0           # show "station nulled: …" this long after a reply reported it
 
@@ -605,7 +607,9 @@ class GsClient(threading.Thread):
         try:
             status, data, _ = self._http.request(
                 "POST", HTFP_CAL_ROUTE, self._upload_token,
-                json.dumps({"channels": channels, "base_revision": base}).encode(), "application/json",
+                json.dumps({"channels": channels, "base_revision": base,
+                            **({"require_base_revision": True} if HTFP_CAL_STRICT_FEATURE in self.features else {})}
+                           ).encode(), "application/json",
                 timeout=self._quick_timeout())
         except OSError as e:
             # Whether it arrived shows in the next revision.
@@ -616,7 +620,15 @@ class GsClient(threading.Thread):
         except ValueError:
             d = {}
         d = d if isinstance(d, dict) else {}
-        final = status == 200 or status in (400, 422)
+        if status == 409 and d.get("code") == "calibration_changed":
+            with self._lock:
+                if self._cal_upload == job:
+                    self._cal_upload = None
+            self._follow_calibration({HTFP_CAL_REVISION_KEY: d.get("revision")})     # compared again
+            return
+        # Refused, also for a cell in use by a fill: shown, and sent again only
+        # when the operator says so.
+        final = status in (200, 400, 409, 422)
         if final:
             with self._lock:
                 if self._cal_upload == job:

@@ -198,6 +198,27 @@ class EndToEnd(unittest.TestCase):
         self.edit(self.window(), 2001.0)                         # a new save is sent again
         self.until(lambda: self.w._cal.station_revision == 8)
 
+    def test_saved_at_the_station_in_the_same_moment(self):
+        self.gs.features.append(G.HTFP_CAL_STRICT_FEATURE)
+        self.gs.change_before_post = station(8, kg50=cell(1800.0))
+        self.edit(self.window(), 2000.0)
+        self.connect()
+        self.until(lambda: self.info and self.info[-1]["sync"] == {"ch0": C.CONFLICT})
+        self.assertTrue(self.posts()[0]["require_base_revision"])
+        self.assertAlmostEqual(self.gs.htfp_cal["channels"]["htfp_kg50"]["linear"]["m"], 1800.0)
+
+    def test_a_cell_in_use_is_sent_again_only_on_request(self):
+        self.gs.cal_post_reply = (409, {"code": "fill_cell_in_use", "message": "The tank may be loaded"})
+        self.edit(self.window(), 2000.0)
+        self.connect()
+        self.until(lambda: self.info and self.info[-1]["refused"] == "The tank may be loaded")
+        self.gs.cal_post_reply = None
+        time.sleep(0.6)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertNotIn("require_base_revision", self.posts()[0])     # this station does not list it
+        self.w.resolve_calibration("ch0", "htfp")
+        self.until(lambda: self.w._cal.station_revision == 8)
+
     def test_nothing_is_sent_in_the_countdown_or_while_in_use(self):
         self.gs.launch_clock = {"kind": "t_minus", "anchor_timestamp_ms": time.time() * 1000 + 5000, "duration_ms": 60000}
         self.edit(self.window(), 2000.0)

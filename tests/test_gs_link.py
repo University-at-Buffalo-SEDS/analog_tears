@@ -171,6 +171,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                              {k: f32(x) for k, x in v.items()} if isinstance(v, dict) else
                              [f32(x) for x in v] if isinstance(v, list) else v)
             cal = gs.htfp_cal or {"revision": 0, "channels": {}}
+            if getattr(gs, "change_before_post", None):        # saved at the station in the same moment
+                cal = gs.htfp_cal = gs.change_before_post
+                gs.change_before_post = None
+                gs.extra_reply[G.HTFP_CAL_REVISION_KEY] = cal["revision"]
+            if req.get("require_base_revision") and req["base_revision"] != cal["revision"]:
+                return self._send(409, {"status": "error", "code": "calibration_changed", "message": "changed",
+                                        "revision": cal["revision"]})
             gs.htfp_cal = {"revision": cal["revision"] + 1, "channels": {**cal["channels"], **f32(req["channels"])}}
             gs.extra_reply[G.HTFP_CAL_REVISION_KEY] = gs.htfp_cal["revision"]
             return self._send(200, {"revision": gs.htfp_cal["revision"]})
