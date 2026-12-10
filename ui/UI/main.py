@@ -90,6 +90,7 @@ class RadioWorker(QtCore.QThread):
     samples = QtCore.pyqtSignal(object)        # dict of lists, ~20 per second
     link_stats = QtCore.pyqtSignal(object)     # dict, 4 per second
     board_status = QtCore.pyqtSignal(object)   # htfp_protocol.Status
+    gs_launch = QtCore.pyqtSignal()          # the station launched: start saving
     gs_status = QtCore.pyqtSignal(dict)        # ground-station link: {"ok", "label", "kind", "t0_utc_s"}
     hello = QtCore.pyqtSignal(object)          # htfp_protocol.Hello
     ack = QtCore.pyqtSignal(object)            # dict
@@ -153,6 +154,7 @@ class RadioWorker(QtCore.QThread):
         self.gs_setup = gs_setup
         self._gs_t0_net_ms: Optional[float] = None
         self._gs_kind = "idle"
+        self._gs_launched = False
         self._report = control.ControlReport()   # the HTFP in place of the DAQ
         # A simulated board never changes a station's calibration.
         self.sync_calibration = not self.radio.simulate
@@ -1109,7 +1111,16 @@ class RadioWorker(QtCore.QThread):
             self._gs_t0_net_ms = clock.t0_net_ms
             self._thrust.set_t0(clock.t0_net_ms)
             host_ms = self._gs.clock.to_host_ms(clock.t0_net_ms) if self._gs is not None else None
-            self.launch.gs_clock(None if host_ms is None else host_ms / 1000.0)
+            if host_ms is not None:
+                self.launch.gs_clock(host_ms / 1000.0)
+                running = self._gs.clock.now_ms() <= clock.t0_net_ms + self.launch.POST_S * 1000.0
+                if running and not self._gs_launched:
+                    self._gs_launched = True
+                    self._log_event("info", "gs_launch", "The station launched")
+                    self.gs_launch.emit()
+        elif clock.kind == "idle":
+            self._gs_launched = False
+            self.launch.gs_clock(None)
         self._emit_gs_status()
 
     def _emit_gs_status(self) -> None:

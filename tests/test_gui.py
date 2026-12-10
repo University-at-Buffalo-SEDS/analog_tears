@@ -46,6 +46,39 @@ class EndToEnd(unittest.TestCase):
         self.win.show()
         self.worker.start()
 
+    def test_a_station_launch_starts_saving_once(self):
+        import gs_link as G
+
+        class Gs:
+            clock = G.NetworkClock()
+            status, tank_pressure_source, tls, calibration_revision = {"ok": True, "label": ""}, None, G.TlsOptions(), None
+        now = time.time() * 1000
+        for _ in range(5):
+            Gs.clock.add(now, now, now)
+        w = self.worker
+        w.stop()
+        w.wait(5000)
+        w._gs = Gs()
+        old = G.GsClock("t_plus", now - 60_000)              # connected long after a launch
+        w._on_gs_clock(old)
+        self.pump(0.1)
+        self.assertFalse(self.win._saving_active)
+        w._on_gs_clock(G.GsClock("idle", None))
+        w._on_gs_clock(G.GsClock("t_minus", now + 10_000))
+        self.pump(0.1)
+        self.assertTrue(self.win._saving_active)
+        self.assertEqual(w.launch.phase, "open")
+        self.win._saving_active = False                      # stopped by hand in the countdown: stays off
+        w._on_gs_clock(G.GsClock("t_minus", now + 10_000))
+        self.pump(0.1)
+        self.assertFalse(self.win._saving_active)
+        w._on_gs_clock(G.GsClock("idle", None))
+        w._on_gs_clock(G.GsClock("t_minus", now + 12_000))   # the next launch
+        self.pump(0.1)
+        self.assertTrue(self.win._saving_active)
+        w.launch.close()
+        w._gs = None
+
     def tearDown(self):
         if self.win._cal_window is not None:
             self.win._cal_window.close()

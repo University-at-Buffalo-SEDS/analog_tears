@@ -970,6 +970,28 @@ class GsWindow(unittest.TestCase):
         self.assertEqual(self.events[-1], ("launch_file_close", "GS launch window ended"))
         self.assertGreater(len(self.rec.path.read_text().splitlines()), 340)
 
+    def test_the_station_lost_in_a_long_countdown_changes_nothing(self):
+        self.advance(20)
+        self.rec.gs_clock(self.utc[0] + 60)      # the only reply with the T0
+        self.utc[0] += 3600                      # and this computer's clock is set
+        self.advance(44)
+        self.assertEqual(self.rec.phase, R.ARMED)
+        self.advance(2)
+        self.assertEqual((self.rec.phase, self.events[-1]), (R.OPEN, ("launch_file_open", "GS launch")))
+        self.advance(33)
+        self.assertEqual(self.rec.phase, R.OPEN)
+        self.advance(3)
+        self.assertEqual(self.events[-1], ("launch_file_close", "GS launch window ended"))
+        self.advance(60)
+        self.assertEqual(len(self.events), 2)    # once
+
+    def test_a_countdown_stopped_before_the_window_opens_no_file(self):
+        self.rec.gs_clock(self.utc[0] + 60)
+        self.advance(10)
+        self.rec.gs_clock(None)
+        self.advance(100)
+        self.assertEqual(self.events, [])
+
     def test_a_local_fire_inside_the_gs_window_keeps_it_open_until_its_own_end(self):
         self.rec.gs_clock(self.utc[0] + 5)
         self.advance(5)

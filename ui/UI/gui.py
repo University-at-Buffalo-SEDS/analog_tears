@@ -589,7 +589,7 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(self.launch_metrics["rows"], 0, 0)
         grid.addWidget(self.launch_metrics["pre"], 0, 1)
         lay.addLayout(grid)
-        lay.addWidget(label("Opens on igniter ACK or leaving Idle; 15 s pre-roll, closes 20 s after Idle.", "muted"))
+        lay.addWidget(label("Opens when the station launches, on igniter ACK or leaving Idle, with the 15 s before. Closes 20 s after T0 or Idle. A station launch also starts session saving.", "muted"))
         lay.itemAt(lay.count() - 1).widget().setWordWrap(True)
         return f
 
@@ -658,6 +658,8 @@ class MainWindow(QtWidgets.QMainWindow):
             w.gs_status.connect(self.on_gs_status, q)
         if hasattr(w, "calibration_channels"):
             w.calibration_channels.connect(self.on_calibration_channels, q)
+        if hasattr(w, "gs_launch"):
+            w.gs_launch.connect(self.on_gs_launch, q)
         w.hello.connect(self.on_hello, q)
         w.ack.connect(self.on_ack, q)
         w.radio_check.connect(self.on_radio_check, q)
@@ -1301,6 +1303,11 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     # Session recording
     # ------------------------------------------------------------------
+    def on_gs_launch(self) -> None:
+        """The station launched: session saving runs, as for a local ignition."""
+        self._ensure_saving_active_for_ignition()
+        self.footer.setText("The station launched: saving")
+
     def _ensure_saving_active_for_ignition(self) -> None:
         if self._saving_active:
             if self._saving_paused:
