@@ -8,12 +8,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ui" / "UI"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import calibration as C  # noqa: E402
+import control as K  # noqa: E402
 import gs_link as G  # noqa: E402
 import test_gs_link as TG  # noqa: E402
 
@@ -232,6 +234,82 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.posts(), [])
         self.gs.extra_reply["control"] = {"selected": False, "in_use": False}
         self.until(lambda: self.w._cal.station_revision == 8)
+
+    def rezero(self, win, volts, yes=True, during=None):
+        """Press Re-zero with `volts` on the 50 kg cell and answer the question."""
+        asked = []
+
+        def confirm(_parent, _title, text):
+            asked.append(text)
+            if during:
+                during()
+            return yes
+        with mock.patch.object(CG, "_confirm", confirm):
+            win.rezero_btn.click()
+            self._us = getattr(self, "_us", 0)
+            for _ in range(400):
+                if not win.capture_busy:
+                    break
+                n = 50
+                t = [self._us + i * 1000 for i in range(n)]
+                self._us += n * 1000
+                win.on_samples({"board_us": t, "channel": [0] * n, "volts": [volts] * n, "iadc": [0] * n})
+        return asked
+
+    def test_re_zero_moves_only_the_zero_on_both_sides_and_can_be_undone(self):
+        win = self.window()
+        self.assertFalse(win.rezero_btn.isEnabled())             # nothing to re-zero yet
+        self.assertIn("Calibrate this cell first", win.rezero_lbl.text())
+        self.edit(win, 2000.0)
+        self.connect()
+        self.until(lambda: self.w._cal.station_revision == 8)
+        before = C.get_channel(win.cfg, "ch0")
+        asked = self.rezero(win, before["zero_raw"] + 0.0002)    # 0.4 kg of drift
+        self.assertIn("+0.400 kg", asked[0])
+        self.until(lambda: self.w._cal.station_revision == 9)
+        there = self.gs.htfp_cal["channels"]["htfp_kg50"]
+        self.assertAlmostEqual(there["zero_raw"], before["zero_raw"] + 0.0002, places=9)
+        self.assertAlmostEqual(there["linear"]["m"], before["linear"]["m"])
+        self.assertTrue(C.same_channel({**there, "zero_raw": None}, {**before, "zero_raw": None}))
+        self.assertAlmostEqual(self.w._cal.ch0(before["zero_raw"] + 0.0002), 0.0, places=3)
+        self.until(lambda: not win.undo_zero_btn.isHidden())
+        win.undo_zero_btn.click()
+        self.until(lambda: self.w._cal.station_revision == 10)
+        self.assertAlmostEqual(self.gs.htfp_cal["channels"]["htfp_kg50"]["zero_raw"], before["zero_raw"], places=9)
+        self.assertTrue(win.undo_zero_btn.isHidden())
+
+    def test_re_zero_changes_nothing_when_declined_unsaved_in_use_or_changed_meanwhile(self):
+        win = self.window()
+        self.edit(win, 2000.0)
+        rev = C.load_file(self.path)["revision"]
+        self.assertEqual(len(self.rezero(win, 0.0004, yes=False)), 1)
+        self.rezero(win, 0.0004, during=lambda: win.cfg["extra_channels"].update(ch0=cell(2100.0)))
+        self.assertIn("changed meanwhile", win.status.text())
+        win._load()
+        self.assertEqual(C.load_file(self.path)["revision"], rev)
+        win.cfg["extra_channels"]["ch0"] = cell(2001.0)
+        win._mark_dirty()
+        self.assertFalse(win.rezero_btn.isEnabled())
+        self.assertIn("Save or discard", win.rezero_lbl.text())
+        win._save()
+        self.assertTrue(win.rezero_btn.isEnabled())
+        win.set_control(K.ControlView(known=True, selected=True, in_use=True))
+        self.assertFalse(win.rezero_btn.isEnabled())
+        win.set_control(K.ControlView())
+        win._select_sensor(C.SENSOR_BY_CHANNEL["iadc"])          # the PT: at the station
+        self.assertTrue(win.rezero_btn.isHidden())
+
+    def test_a_refused_re_zero_leaves_the_calibration_as_it_was(self):
+        win = self.window()
+        self.edit(win, 2000.0)
+        cfg = json.loads(self.path.read_text())                  # somebody else saved the file
+        cfg["revision"] += 1
+        self.path.write_text(json.dumps(cfg))
+        zero = C.get_channel(win.cfg, "ch0")["zero_raw"]
+        self.rezero(win, zero + 0.0002)
+        self.assertIn("changed since it was loaded", win.status.text())
+        self.assertEqual((win.dirty_channels, C.get_channel(win.cfg, "ch0")["zero_raw"]), (set(), zero))
+        self.assertTrue(win.undo_zero_btn.isHidden())
 
     def test_a_simulated_board_sends_nothing(self):
         self.w.sync_calibration = False

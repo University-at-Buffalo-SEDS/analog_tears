@@ -262,6 +262,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         self.station: Optional[dict] = None
         # The station calibration each load cell's shown values started from.
         self.station_base: dict[str, Optional[dict]] = {}
+        # The last re-zero of each cell: (zero before, zero set).
+        self._rezeroed: dict[str, tuple[Optional[float], float]] = {}
         self.in_use = False              # the station depends on this HTFP now: all read-only
         self._build()
         self._load(initial=True)
@@ -503,6 +505,20 @@ class CalibrationWindow(QtWidgets.QWidget):
             brow.addWidget(b)
         brow.addStretch(1)
         gl.addLayout(brow)
+        # Re-zero, as in the station's Calibration tab: only the zero moves.
+        zr = QtWidgets.QHBoxLayout()
+        zr.setSpacing(8)
+        self.rezero_btn = button("Re-zero…", "accent")
+        self.rezero_btn.setToolTip("Nothing on the cell: the reading now becomes 0. The slope and the points stay.")
+        self.rezero_btn.clicked.connect(self._rezero)
+        self.undo_zero_btn = button("Undo re-zero")
+        self.undo_zero_btn.clicked.connect(self._undo_rezero)
+        self.rezero_lbl = label("", "muted")
+        self.rezero_lbl.setWordWrap(True)
+        zr.addWidget(self.rezero_btn)
+        zr.addWidget(self.undo_zero_btn)
+        zr.addWidget(self.rezero_lbl, 1)
+        gl.addLayout(zr)
         left.addWidget(g)
 
         # points table
@@ -620,7 +636,9 @@ class CalibrationWindow(QtWidgets.QWidget):
         ab.addLayout(r3b)
         r4 = QtWidgets.QHBoxLayout()
         r4.setSpacing(8)
-        self.capture_zero_btn = button("Capture zero (tare)")
+        self.capture_zero_btn = button("Capture zero for the fit")
+        self.capture_zero_btn.setToolTip("A new zero point: the fit is calculated again, so the slope can change. "
+                                         "To set only the zero use Re-zero.")
         self.capture_zero_btn.clicked.connect(self._capture_tare)
         self.remove_zero_btn = button("Remove zero")
         self.remove_zero_btn.clicked.connect(self._remove_zero)
@@ -976,6 +994,82 @@ class CalibrationWindow(QtWidgets.QWidget):
             self._mark_dirty()
             self.set_status("Zero removed.", "info")
 
+    def _rezero_blocked(self) -> str:
+        """Why this cell cannot be re-zeroed now, or ""."""
+        if self.in_use:
+            return IN_USE_TEXT
+        if not C.ChannelEval(C.get_channel(self.cfg, self.key)).valid:
+            return "Calibrate this cell first."
+        if self.key in self.dirty_channels:
+            return "Save or discard the changes first."
+        return ""
+
+    def _save_zero(self, zero: Optional[float]) -> bool:
+        """Save this cell with another zero, everything else as it is."""
+        ch = copy.deepcopy(C.get_channel(self.cfg, self.key))
+        ch["zero_raw"] = zero
+        self.cfg["extra_channels"][self.key] = ch
+        self._mark_dirty()
+        self._save()
+        if self.key in self.dirty_channels:      # refused: the reason is shown, nothing stays half done
+            reason = self.status.text()
+            self.dirty_channels.discard(self.key)
+            if self.dirty_channels:
+                self._mark_dirty_keep()
+            else:
+                C.clear_draft(self.path)
+            self.cfg["extra_channels"][self.key] = C.get_channel(C.load_file(self.path), self.key) or C.empty_channel()
+            self._refresh()
+            self.set_status(reason, "danger")
+            return False
+        return True
+
+    def _rezero(self) -> None:
+        if self.capture_busy or self._rezero_blocked():
+            return
+        key = self.key
+
+        def done(summary, error):
+            if error:
+                self.set_status(error, "danger")
+                return
+            ch = C.get_channel(self.cfg, key)
+            if key != self.key or self._rezero_blocked():
+                self.set_status("Not re-zeroed: the calibration changed during the measurement. Try again.", "warn")
+                return
+            now, old = C.evaluate(ch, summary.mean), ch.get("zero_raw")
+            if not _confirm(self, f"Re-zero the {self.sensor.label}?",
+                            f"It reads {now:+.3f} {self.sensor.expected_unit} now. This becomes 0.\n\n"
+                            "Nothing may hang or press on it, except what should not be weighed. "
+                            "The slope and the points stay."):
+                self.set_status("Not re-zeroed.", "info")
+                return
+            # The station may have sent another calibration while the question was open.
+            if self._rezero_blocked() or not C.same_channel(ch, C.get_channel(self.cfg, key)):
+                self.set_status("Not re-zeroed: the calibration changed meanwhile. Try again.", "warn")
+                return
+            if self._save_zero(float(summary.mean)):
+                self._rezeroed[key] = (old, float(summary.mean))
+                self._refresh()
+                self.set_status(f"{self.sensor.label} re-zeroed: {now:+.3f} {self.sensor.expected_unit} is now 0. "
+                                "It is sent to the ground station when connected.", "ok")
+
+        if self.start_capture(lambda n, t: self.set_status(f"Measuring the zero: {n}/{t}…", "info"), done):
+            self.set_status("Measuring the zero…", "info")
+
+    def _undo_rezero(self) -> None:
+        last = self._rezeroed.get(self.key)
+        if last is None or self.capture_busy or self._rezero_blocked() or not self._zero_is(last[1]):
+            return
+        if self._save_zero(last[0]):
+            self._rezeroed.pop(self.key, None)
+            self._refresh()
+            self.set_status(f"{self.sensor.label}: the zero from before is back.", "ok")
+
+    def _zero_is(self, zero: float) -> bool:
+        z = (C.get_channel(self.cfg, self.key) or {}).get("zero_raw")
+        return z is not None and abs(z - zero) <= 1e-6 * abs(zero) + 1e-12      # the station keeps f32
+
     def _capture_tare(self) -> None:
         def done(summary, error):
             if error:
@@ -1116,6 +1210,14 @@ class CalibrationWindow(QtWidgets.QWidget):
                   self.refit_btn, self.reset_btn, self.apply_linear_btn, self.remove_point_btn, self.remove_zero_btn):
             w.setEnabled(not busy and not owned and not self.in_use)
         self.new_seq_btn.setEnabled(not busy and not owned and not self.in_use)
+        cell = self.key in C.SYNCED              # the PT is zeroed at the station
+        why = self._rezero_blocked()
+        last = self._rezeroed.get(self.key)
+        self.rezero_btn.setVisible(cell)
+        self.rezero_btn.setEnabled(not busy and not why)
+        self.undo_zero_btn.setVisible(cell and last is not None and self._zero_is(last[1]))
+        self.undo_zero_btn.setEnabled(not busy and not why)
+        self.rezero_lbl.setText((why or "Sets only the zero, with nothing on the cell.") if cell else "")
         rev = (self.station or {}).get("revision")
         shared = self.key in C.SYNCED and self.station_channel() is not None
         self.station_lbl.setVisible(owned or shared or self.in_use)
